@@ -39,7 +39,7 @@ final class StreamController: NSObject, ObservableObject, ARSessionDelegate, AVC
     @Published private(set) var maskMilliseconds: Double = 0
     /// Person mask quality: fast is several times cheaper; balanced is what it used before.
     @Published private(set) var fastMask = UserDefaults.standard.object(forKey: "fastMask4") as? Bool ?? false
-    @Published private(set) var orientationName = "Portrait"
+    @Published private(set) var orientationName = "Landscape"
     /// Shown while the phone is hot and the frame rate is capped; nil otherwise.
     @Published private(set) var thermalNote: String?
     // Defaults suit a dark room, so nothing needs touching:
@@ -99,6 +99,7 @@ final class StreamController: NSObject, ObservableObject, ARSessionDelegate, AVC
     private var lastPreviewTime: CFTimeInterval = 0
     /// Clockwise quarter turns that make the sensor image upright for how the phone is held.
     private var quarterTurns = 0
+    private var isUpright = false
     private var segmentationEnabled = false
     private var segmentationInFlight = false
     /// Latest person mask, already rotated and sized to match the depth for `turns`.
@@ -143,15 +144,18 @@ final class StreamController: NSObject, ObservableObject, ARSessionDelegate, AVC
 
     @objc private func orientationChanged() {
         // The LiDAR sensor's native image is upright with the phone in landscape, USB-C port on the right.
+        // Only landscape is sent. Held upright, the last landscape orientation is kept and the
+        // screen asks for the phone to be turned.
         let turns: Int
         switch UIDevice.current.orientation {
         case .landscapeLeft: turns = 0; orientationName = "Landscape"
-        case .portrait: turns = 1; orientationName = "Portrait"
         case .landscapeRight: turns = 2; orientationName = "Landscape (flipped)"
-        case .portraitUpsideDown: turns = 3; orientationName = "Portrait (upside down)"
+        case .portrait, .portraitUpsideDown:
+            arQueue.async { self.isUpright = true }   // the Mac is told, so it can say so too
+            return
         default: return // face up/down or unknown: keep the last orientation
         }
-        arQueue.async { self.quarterTurns = turns }
+        arQueue.async { self.quarterTurns = turns; self.isUpright = false }
     }
 
     func startSession() {
@@ -364,7 +368,7 @@ final class StreamController: NSObject, ObservableObject, ARSessionDelegate, AVC
         // Payload planes, in protocol order: depth, confidence, then the person mask when
         // one matches the current orientation.
         var payload = millimeters
-        var flags: DepthWireProtocol.Flags = []
+        var flags: DepthWireProtocol.Flags = isUpright ? [.upright] : []
         if let confidence = confidenceMap.flatMap({ Self.confidence(from: $0, quarterTurns: quarterTurns) }) {
             payload.append(confidence)
             flags.insert(.confidence)

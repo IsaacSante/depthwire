@@ -13,6 +13,8 @@ final class DepthReceiver {
         var camera: DepthWireProtocol.CameraInfo? // the phone's lens and which way is down
         var width: Int
         var height: Int
+        /// The phone is being held upright instead of in landscape.
+        var isUpright = false
     }
 
     /// Called on `queue`.
@@ -165,7 +167,9 @@ final class DepthReceiver {
                 self.lastFrame = Date()
                 self.link = .receiving(self.phoneName, self.via)
                 self.onFrame?(Frame(depth: depth, confidence: confidence, personMask: mask, camera: camera,
-                                    width: width, height: height))
+                                    width: width, height: height,
+                                    // an older phone app sends a tall picture instead of the flag
+                                    isUpright: header.flags.contains(.upright) || height > width))
             }
             self.receiveHeader(on: connection)
         }

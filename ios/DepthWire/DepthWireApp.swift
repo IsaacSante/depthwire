@@ -9,173 +9,348 @@ struct DepthWireApp: App {
     }
 }
 
+/// One screen: the depth picture, and a card saying whether it's reaching the Mac.
+/// Everything else lives behind Settings, so the phone can be mounted and left alone.
 struct ContentView: View {
     @StateObject private var controller = StreamController()
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("dimScreen") private var dimScreen = true
+    @State private var showSettings = false
+    /// When depth started reaching a Mac, for the running time.
+    @State private var sendingSince: Date?
+    @State private var lastTouch = Date()
+
+    private var isSending: Bool { if case .sending = link { return true }; return false }
+
+    #if DEBUG
+    /// `-demo sending` (or `looking`, `nonetwork`) shows that state in the simulator, which has no LiDAR.
+    private static let demo = UserDefaults.standard.string(forKey: "demo")
+    #else
+    private static let demo: String? = nil
+    #endif
+    private var link: StreamController.Link {
+        switch Self.demo {
+        case "sending": return .sending(count: 1, via: "Wi-Fi")
+        case "looking", "nonetwork": return .waiting
+        default: return controller.link
+        }
+    }
+    private var network: String? {
+        switch Self.demo {
+        case "nonetwork": return nil
+        case .some: return "Wi-Fi"
+        default: return controller.network
+        }
+    }
+    private var isSupported: Bool { Self.demo != nil || controller.isSupported }
 
     var body: some View {
-        Group {
-            if verticalSizeClass == .compact {
-                // Landscape: preview on the left, controls on the right.
-                HStack(spacing: 24) {
-                    preview
-                    VStack(spacing: 16) {
-                        title
-                        statusText
-                        Spacer()
-                        streamButton
+        GeometryReader { geo in
+            // by the screen's own shape, so it never depends on how iOS classes the device
+            let landscape = geo.size.width > geo.size.height
+            TimelineView(.periodic(from: .now, by: 1)) { clock in
+                let dimmed = dimScreen && isSending && !showSettings && clock.date.timeIntervalSince(lastTouch) > 60
+                ZStack {
+                    if !landscape {
+                        turnThePhone
+                    } else {
+                        if showSettings {
+                            settings(landscape: landscape)
+                        } else {
+                            overlay(now: clock.date, landscape: landscape)
+                        }
+                        if dimmed { dimmedScreen(now: clock.date) }
                     }
-                    .frame(maxWidth: 280)
                 }
-            } else {
-                VStack(spacing: 20) {
-                    title
-                    preview
-                    statusText
-                    Spacer()
-                    streamButton
-                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .statusBarHidden(true)
             }
         }
-        .padding()
+        .background(Color.black)
+        .preferredColorScheme(.dark)
+        // any touch wakes a dimmed screen and restarts its minute
+        .simultaneousGesture(TapGesture().onEnded { lastTouch = Date() })
         // streams as soon as it opens, and picks up again when it comes back from a lock or the
-        // background, so an unattended setup never needs a Stream press
+        // background, so an unattended setup never needs a button press
         .onAppear {
             controller.startSession()
             if !controller.isStreaming { controller.setStreaming(true) }
+            if isSending { sendingSince = Date() }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { controller.resume() }
+            if phase == .active { controller.resume(); lastTouch = Date() }
+        }
+        .onChange(of: isSending) { _, sending in
+            sendingSince = sending ? Date() : nil
+            lastTouch = Date()
         }
     }
 
-    private var title: some View {
-        Text("DepthWire")
-            .font(.largeTitle.bold())
-    }
+    // MARK: the picture
 
-    private var preview: some View {
-        Group {
-            if let preview = controller.preview {
+    /// The depth picture fills the screen. It is darkened a little at the top and bottom so the
+    /// words drawn straight on it stay readable whatever the room looks like.
+    private var picture: some View {
+        // The whole picture, never cropped and never drawn over: what's on screen is exactly what
+        // is sent to the Mac. It is an overlay of a plain colour so it can never set the layout's size.
+        Color.black.overlay {
+            if let preview = controller.preview ?? Self.demoPicture {
                 Image(decorative: preview, scale: 1)
                     .resizable()
-                    .aspectRatio(CGFloat(preview.width) / CGFloat(preview.height), contentMode: .fit)
-            } else {
-                Color.black
-                    .aspectRatio(4 / 3, contentMode: .fit)
+                    .aspectRatio(contentMode: .fit)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
     }
 
-    /// The ARKit depth source still works, but the choice is hidden to keep the screen simple:
-    /// the LiDAR Camera is the one that holds up in the dark. Set to true to bring the picker back.
-    private static let showsDepthSourcePicker = false
+    /// Stands in for depth in the simulator: a 4:3 picture in light and mid greys, like the real one.
+    private static let demoPicture: CGImage? = {
+        guard demo != nil else { return nil }
+        let width = 320, height = 240
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        for y in 0..<height { for x in 0..<width { pixels[y * width + x] = UInt8(110 + (x * 90 / width + y * 40 / height) % 120) } }
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width,
+                       space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: 0),
+                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }()
 
-    private var statusText: some View {
-        VStack(spacing: 6) {
-            Label(controller.orientationName, systemImage: controller.orientationName.hasPrefix("Portrait")
-                  ? "iphone" : "iphone.landscape")
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 10).padding(.vertical, 4)
-                .background(.thinMaterial, in: Capsule())
-            linkCard
-            speeds
-            if controller.isLidarCameraSupported {
-                if Self.showsDepthSourcePicker {
-                    Picker("Depth source", selection: Binding(get: { controller.depthSource },
-                                                              set: { controller.setDepthSource($0) })) {
-                        ForEach(DepthSource.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 300)
-                }
-                if controller.depthSource == .lidarCamera {
-                    Toggle("Fill holes", isOn: Binding(get: { controller.fillHoles },
-                                                       set: { controller.setFillHoles($0) }))
-                        .frame(maxWidth: 300)
-                }
-            }
-            Toggle("Person segmentation (fast)", isOn: Binding(get: { controller.fastMask },
-                                                     set: { controller.setFastMask($0) }))
-                .frame(maxWidth: 300)
-            if let note = controller.thermalNote {
-                Label(note, systemImage: "thermometer.high")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
+    /// DepthWire sends a landscape picture only. Held upright, the screen says so and nothing else.
+    private var turnThePhone: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "rectangle.portrait.rotate").font(.system(size: 44, weight: .regular))
+                .foregroundStyle(DW.signal)
+            DWStateWord(text: "Turn the phone\nsideways", size: 34, color: .white, alignment: .center)
+            Text("DepthWire works in landscape.")
+                .font(.system(size: 14, weight: .medium)).foregroundStyle(.white.opacity(0.75))
         }
         .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
     }
 
-    /// Is a Mac taking the depth, and over what.
-    private var linkCard: some View {
-        let (color, symbol, title, detail): (Color, String, String, String) = {
-            switch controller.link {
-            case .sending(let count, let via):
-                return (.green, via == "Wi-Fi" ? "wifi" : "cable.connector",
-                        count == 1 ? "Sending to your Mac" : "Sending to \(count) Mac apps", "Over \(via)")
-            case .waiting:
-                if let network = controller.network {
-                    return (.orange, "desktopcomputer", "Looking for your Mac",
-                            "This iPhone is on \(network). Open DepthWire on a Mac on the same network.")
+    // MARK: what's drawn on it
+
+    private struct Look {
+        var symbol: String?      // nil shows the mark
+        var word: String
+        var note: String?
+        var isProblem = false
+    }
+
+    private var look: Look {
+        guard isSupported else {
+            return Look(symbol: "exclamationmark.triangle", word: "No LiDAR",
+                        note: "This device has no LiDAR scanner, so it can't measure depth.", isProblem: true)
+        }
+        switch link {
+        case .sending:
+            return Look(symbol: nil, word: "Sending depth\nto Mac", note: controller.thermalNote)
+        case .waiting:
+            if network == nil {
+                return Look(symbol: "exclamationmark.triangle", word: "No network",
+                            note: "Join the same Wi-Fi as your Mac, or plug in an Ethernet adapter.", isProblem: true)
+            }
+            return Look(symbol: "magnifyingglass", word: "Looking\nfor Mac", note: "Open DepthWire on your Mac.")
+        case .problem(let text):
+            return Look(symbol: "exclamationmark.triangle", word: text, note: controller.status, isProblem: true)
+        case .stopped:
+            return Look(symbol: "pause", word: "Not sending", note: "Sending is turned off.")
+        }
+    }
+
+    private var connectionInUse: DWConnection.Use {
+        if case .sending(_, let via) = link { return via == "a cable" ? .ethernet : .wifi }
+        switch network {
+        case "a cable": return .ethernet
+        case "Wi-Fi": return .wifi
+        default: return .none
+        }
+    }
+
+    /// The state along the top, the picture in the middle, the readings along the bottom.
+    /// Nothing is drawn over the picture.
+    private func overlay(now: Date, landscape: Bool) -> some View {
+        VStack(spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                state
+                Spacer(minLength: 8)
+                if link == .stopped, isSupported {
+                    Button("Start sending") { controller.setStreaming(true) }
+                        .buttonStyle(DWButtonStyle(tone: .problem))
                 }
-                return (.red, "wifi.slash", "Not on a network",
-                        "Join the same Wi-Fi as your Mac, or connect them with a cable.")
-            case .problem(let text):
-                return (.red, "exclamationmark.triangle", text, controller.status)
-            case .stopped:
-                return (.gray, "pause.circle", "Stopped", "Press Stream to start sending.")
+                Button { showSettings = true } label: {
+                    Label("Settings", systemImage: "slider.horizontal.3")
+                }
+                .buttonStyle(DWButtonStyle(tone: .problem))
             }
-        }()
-        return HStack(spacing: 12) {
-            Image(systemName: symbol).font(.title2).foregroundStyle(color).frame(width: 30)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline)
-                Text(detail).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            picture
+            readings(now: now)
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 12)
+        .padding(.bottom, 2)
+    }
+
+    private var state: some View {
+        let look = look
+        return HStack(alignment: .center, spacing: 10) {
+            if let symbol = look.symbol {
+                Image(systemName: symbol).font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(look.isProblem ? DW.signal : .white)
+            } else {
+                DWLineD(height: 24, color: DW.signal)
             }
+            DWStateWord(text: look.word.replacingOccurrences(of: "\n", with: " "), size: 24, color: .white)
+                .layoutPriority(1)
+            if let note = look.note {
+                Text(note).font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.75))
+                    .lineLimit(2).padding(.leading, 4)
+            }
+        }
+    }
+
+    /// Which connection is in use on the left; who it's going to, how fast and for how long on the right.
+    private func readings(now: Date) -> some View {
+        let use = connectionInUse
+        return HStack(alignment: .bottom, spacing: 24) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .top, spacing: 14) {
+                    connection("wifi", "Wi-Fi", active: use == .wifi,
+                               detail: use == .wifi ? (isSending ? "In use" : "Default") : use == .ethernet ? "Standby" : "Not joined")
+                    connection("cable.connector", "Ethernet", active: use == .ethernet,
+                               detail: use == .ethernet ? (isSending ? "In use" : "Plugged in") : use == .wifi ? "Plug in a cable" : "Not plugged in")
+                }
+                Text("Phone and Mac must both use the same one.")
+                    .font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.6))
+            }
+            .frame(width: 310)
             Spacer(minLength: 0)
-            Circle().fill(color).frame(width: 12, height: 12)
-        }
-        .multilineTextAlignment(.leading)
-        .padding(.horizontal, 14).padding(.vertical, 10)
-        .frame(maxWidth: 340)
-        .background(color.opacity(0.15), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(color.opacity(0.5)))
-    }
-
-    /// Live frame rates: depth captured, frames sent to the Mac, and person masks made.
-    private var speeds: some View {
-        HStack(spacing: 14) {
-            speed("Depth", String(format: "%.0f fps", controller.depthFps))
-            speed("Sent", controller.isStreaming ? String(format: "%.0f fps", controller.fps) : "–")
-            speed("Mask", controller.isStreaming
-                  ? String(format: "%.0f fps · %.0f ms", controller.maskFps, controller.maskMilliseconds) : "–")
-        }
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func speed(_ label: String, _ value: String) -> some View {
-        VStack(spacing: 1) {
-            Text(label).font(.caption2).foregroundStyle(.secondary)
-            Text(value).font(.callout.monospacedDigit().weight(.semibold))
+            if case .sending(let count, _) = link {
+                HStack(alignment: .top, spacing: 14) {
+                    reading("To", count == 1 ? "1 Mac" : "\(count) Mac apps")
+                    reading("Rate", String(format: "%.0f fps", controller.fps))
+                    reading("Running", DW.clock(now.timeIntervalSince(sendingSince ?? now)))
+                }
+                .frame(width: 270)
+                .padding(.bottom, 4)
+            }
         }
     }
 
-    private var streamButton: some View {
-        Button {
-            controller.setStreaming(!controller.isStreaming)
-        } label: {
-            Text(controller.isStreaming ? "Stop" : "Stream")
-                .font(.title2.bold())
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
+    /// One of the two connections: a line above it when it's the one in use, faded when it isn't.
+    private func connection(_ symbol: String, _ name: String, active: Bool, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Rectangle().fill(active ? DW.signal : Color.white.opacity(0.35)).frame(height: active ? 3 : 1)
+                .frame(height: 3, alignment: .top)
+            HStack(spacing: 8) {
+                Image(systemName: symbol).font(.system(size: 14, weight: .medium)).frame(width: 18)
+                VStack(alignment: .leading, spacing: 2) {
+                    DWLabel(name, color: .white, opacity: 1)
+                    Text(detail).font(.system(size: 11)).lineLimit(1).minimumScaleFactor(0.8)
+                }
+            }
+            .foregroundStyle(.white)
+            .opacity(active ? 1 : 0.6)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(controller.isStreaming ? .red : .accentColor)
-        .disabled(!controller.isSupported)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func reading(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            DWLabel(label, color: .white, opacity: 0.75)
+            Text(value).font(.system(size: 15, weight: .semibold).monospacedDigit()).foregroundStyle(.white)
+                .lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: settings
+
+    /// Settings cover the picture with a dark sheet: a list is unreadable over moving depth.
+    private func settings(landscape: Bool) -> some View {
+        let tone = DWTone(fill: .clear, on: .white)
+        let segment = DWTone(fill: .black, on: .white)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                DWStateWord(text: "Settings", size: 28, color: .white)
+                Spacer()
+                Button("Done") { showSettings = false }.buttonStyle(DWButtonStyle(tone: .problem))
+            }
+            DWRule(color: .white).padding(.top, 10)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    row("Connection") {
+                        Text("Wi-Fi, or Ethernet when plugged in").font(.system(size: 12)).foregroundStyle(.white)
+                    }
+                    if controller.isLidarCameraSupported, controller.depthSource == .lidarCamera {
+                        row("Fill holes") {
+                            DWSegment(isOn: Binding(get: { controller.fillHoles }, set: { controller.setFillHoles($0) }), tone: segment)
+                        }
+                    }
+                    row("Person mask, fast") {
+                        DWSegment(isOn: Binding(get: { controller.fastMask }, set: { controller.setFastMask($0) }), tone: segment)
+                    }
+                    row("Dim screen after 1 min") { DWSegment(isOn: $dimScreen, tone: segment) }
+                    DWFact(label: "Depth", value: String(format: "%.0f fps", controller.depthFps), tone: tone)
+                    DWFact(label: "Sent", value: controller.isStreaming ? String(format: "%.0f fps", controller.fps) : "–", tone: tone)
+                    DWFact(label: "Mask", value: controller.isStreaming
+                           ? String(format: "%.0f fps · %.0f ms", controller.maskFps, controller.maskMilliseconds) : "–", tone: tone)
+                    DWFact(label: "Held", value: controller.orientationName, tone: tone)
+                    if let note = controller.thermalNote {
+                        Label(note, systemImage: "thermometer.high").font(.system(size: 12))
+                            .foregroundStyle(DW.signal).padding(.top, 10)
+                    }
+                    Button(controller.isStreaming ? "Stop sending" : "Start sending") {
+                        controller.setStreaming(!controller.isStreaming)
+                    }
+                    .buttonStyle(DWButtonStyle(tone: .problem, filled: !controller.isStreaming, large: true))
+                    .disabled(!isSupported)
+                    .padding(.top, 16)
+                }
+            }
+            .scrollIndicators(.hidden)
+        }
+        .padding(.horizontal, landscape ? 8 : 20)
+        .padding(.vertical, landscape ? 18 : 14)
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.ignoresSafeArea())
+    }
+
+    private func row<Control: View>(_ label: String, @ViewBuilder control: () -> Control) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                DWLabel(label, color: .white, opacity: 0.8)
+                Spacer(minLength: 8)
+                control()
+            }
+            .padding(.vertical, 8)
+            DWHairline(color: .white, opacity: 0.6)
+        }
+    }
+
+    // MARK: long runs
+
+    /// A black screen for unattended hours: saves the display and keeps the phone cooler.
+    /// Depth keeps going; a touch brings the picture back.
+    private func dimmedScreen(now: Date) -> some View {
+        var facts = [connectionInUse == .ethernet ? "Ethernet" : "Wi-Fi", String(format: "%.0f fps", controller.fps)]
+        if let since = sendingSince { facts.append(DW.clock(now.timeIntervalSince(since))) }
+        return ZStack(alignment: .bottomLeading) {
+            Color.black
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    DWLineD(height: 34, color: DW.signal)
+                    DWStateWord(text: "Sending depth", size: 34, color: Color(white: 0.55))
+                }
+                DWLabel(facts.joined(separator: " · "), color: .white, opacity: 0.55)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .padding(.horizontal, 60)
+            DWLabel("Tap to wake", color: .white, opacity: 0.3).padding(.horizontal, 60).padding(.bottom, 26)
+        }
+        .ignoresSafeArea()
+        .contentShape(Rectangle())
     }
 }

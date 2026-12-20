@@ -12,6 +12,7 @@ struct DepthWireApp: App {
                 .environmentObject(model)
                 .preferredColorScheme(.dark)   // the window is designed dark; depth reads best on it
         }
+        .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
     }
 }
@@ -83,8 +84,9 @@ final class AppModel: ObservableObject {
     var outputSize: (width: Int, height: Int) { (Int(CameraConstants.sizes[sizeIndex].width), Int(CameraConstants.sizes[sizeIndex].height)) }
     /// Show the phone's whole picture in the corner while setting up.
     @Published var showOverview = Saved.bool("showOverview", true) { didSet { changed("showOverview", showOverview) } }
-    /// Show only what isn't part of the recorded empty room.
-    @Published var hideRoom = Saved.bool("hideRoom", false) { didSet { changed("hideRoom", hideRoom) } }
+    /// Show only what isn't part of the recorded empty room. Off at every launch: there is no
+    /// recorded room until this run calibrates.
+    @Published var hideRoom = false { didSet { pushSettings() } }
     /// Find people with the phone's color camera instead of the recorded room. Needs light.
     @Published var peopleFromCamera = Saved.bool("peopleFromCamera", false) { didSet { changed("peopleFromCamera", peopleFromCamera) } }
     @Published var playerColors = Saved.bool("playerColors", false) { didSet { changed("playerColors", playerColors) } }
@@ -100,6 +102,13 @@ final class AppModel: ObservableObject {
     /// The phone's own tilt reading, when its app sends one; the tilt slider is then unused.
     @Published var phoneTilt: Double?
     @Published var playerCount = 0
+    /// The phone is being held upright. DepthWire works in landscape, so the window says to turn it.
+    @Published var phoneUpright = false
+    /// When depth started arriving, for the running time; nil while there is none.
+    @Published var receivingSince: Date?
+    /// When depth last stopped, and how long it had been running until then.
+    @Published var lostSince: Date?
+    @Published var lastRun: TimeInterval?
 
     private let installer = ExtensionInstaller()
     private let receiver = DepthReceiver()
@@ -122,13 +131,10 @@ final class AppModel: ObservableObject {
     private var frameCount = 0
     private var fpsWindowStart = CFAbsoluteTimeGetCurrent()
 
-    /// The recorded empty room, kept between launches.
-    private static let roomFile: URL = {
-        let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("DepthWire", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        return folder.appendingPathComponent("empty-room.bin")
-    }()
+    /// Where earlier versions kept the recorded room between launches. Nothing is kept now: a
+    /// calibration belongs to one run, because the phone or the room may have moved since.
+    private static let oldRoomFile = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("DepthWire", isDirectory: true).appendingPathComponent("empty-room.bin")
 
     init() {
         installer.onStatus = { [weak self] text in self?.extensionStatus = text }
@@ -137,8 +143,23 @@ final class AppModel: ObservableObject {
         }
         receiver.onLink = { [weak self] link in
             DispatchQueue.main.async {
-                self?.link = link
-                if link == .searching { self?.fps = 0 }
+                guard let self else { return }
+                self.link = link
+                switch link {
+                case .receiving:
+                    if self.receivingSince == nil { self.receivingSince = Date() }
+                    self.lostSince = nil
+                case .searching:
+                    self.fps = 0
+                    self.phoneUpright = false
+                    if let since = self.receivingSince {
+                        self.lastRun = Date().timeIntervalSince(since)
+                        self.lostSince = Date()
+                    }
+                    self.receivingSince = nil
+                case .connecting:
+                    break
+                }
             }
         }
         receiver.onFrame = { [weak self] frame in self?.handleFrame(frame) }
@@ -146,9 +167,7 @@ final class AppModel: ObservableObject {
         // Reading the camera list from CoreMediaIO needs camera permission.
         AVCaptureDevice.requestAccess(for: .video) { _ in }
         installer.activate()
-        receiver.queue.async { [self] in
-            if let data = try? Data(contentsOf: Self.roomFile) { segmenter.importBackground(data) }
-        }
+        try? FileManager.default.removeItem(at: Self.oldRoomFile)
         receiver.start()
         receiver.queue.async { [weak self] in self?.connectSinkIfNeeded() }
         pushSettings()
@@ -177,11 +196,10 @@ final class AppModel: ObservableObject {
         receiver.queue.async { [self] in
             segmenter.clearBackground()
             lastBackgroundState = .none
-            try? FileManager.default.removeItem(at: Self.roomFile)
         }
     }
 
-    /// Every setting back to how the app first opens. The recorded room is kept.
+    /// Every setting back to how the app first opens. This run's calibration is kept.
     func resetToDefaults() {
         nearMeters = 0.2; farMeters = 5.0; autoRange = false
         palette = .turbo; framing = .fill
@@ -248,7 +266,7 @@ final class AppModel: ObservableObject {
     private func handleFrame(_ frame: DepthReceiver.Frame) {
         connectSinkIfNeeded()
 
-        let width = frame.width, height = frame.height, mask = frame.personMask
+        let width = frame.width, height = frame.height, mask = frame.personMask, upright = frame.isUpright
         let filtered = preprocessor.process(depth: frame.depth, confidence: frame.confidence,
                                             width: width, height: height)
 
@@ -280,7 +298,6 @@ final class AppModel: ObservableObject {
             case .capturing(let progress): state = .recording(Int(progress * 100))
             case .ready: state = .ready
             }
-            if finished, let data = segmenter.exportBackground() { try? data.write(to: Self.roomFile) }
             DispatchQueue.main.async {
                 self.roomState = state
                 // a fresh recording is there to be used
@@ -356,6 +373,7 @@ final class AppModel: ObservableObject {
                     self.phoneTilt = measuredTilt
                 }
                 if let fps { self.fps = fps }
+                if self.phoneUpright != upright { self.phoneUpright = upright }
                 self.autoRangeMeters = autoRangeMeters
                 if self.hasPersonMask != (mask != nil) { self.hasPersonMask = mask != nil }
                 let players = labels.map { Set($0).subtracting([0]).count } ?? 0
@@ -368,309 +386,564 @@ final class AppModel: ObservableObject {
     }
 }
 
+/// The window: the depth picture on the left, and on the right a rail that walks through
+/// setup once (Connect, Calibrate, Adjust) and then stays on one status card for the run.
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
-    @AppStorage("showAdvanced") private var showAdvanced = false
-    @AppStorage("showAreaOptions") private var showAreaOptions = false
+    /// Setup runs at every launch, so every run starts with a fresh calibration.
+    @State private var setupDone = false
+    @AppStorage("lockControls") private var locked = false
+    @State private var step = Step.connect
+    @State private var showSettings = false
+    @State private var openRow: Row?
 
-    var body: some View {
-        HStack(alignment: .top, spacing: 20) {
-            VStack(alignment: .leading, spacing: 12) {
-                signal
-                feed
-                status
-            }
-            .frame(width: 720)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    emptyRoom
-                    distance
-                    look
-                    advanced
-                    Button("Reset all settings") { model.resetToDefaults() }
-                        .controlSize(.small)
-                        .help("Puts every slider and switch back to how DepthWire first opens. Your calibration is kept.")
-                }
-                .padding(.trailing, 12)
-            }
-            .frame(width: 430)
-        }
-        .padding(20)
-        .frame(height: 860)
+    enum Step: Int, CaseIterable {
+        case connect, calibrate, adjust
+        var title: String { ["Connect", "Calibrate", "Adjust"][rawValue] }
+        var symbol: String { ["iphone", "viewfinder", "slider.horizontal.3"][rawValue] }
     }
 
-    // MARK: the picture
-
-    @ViewBuilder private var feed: some View {
-        // Exactly what the virtual camera sends to other apps: the 16:9 frame including any bars.
-        ZStack {
-            if let preview = model.preview {
-                Image(decorative: preview, scale: 1).resizable()
-            } else {
-                Color(white: 0.12)
-                    .overlay(Text("No depth yet. Open DepthWire on your iPhone.").foregroundStyle(.secondary))
-            }
-        }
-        .aspectRatio(CGFloat(model.outputSize.width) / CGFloat(model.outputSize.height), contentMode: .fit)
-        .frame(maxWidth: .infinity, maxHeight: 420)
-        .overlay(alignment: .bottomTrailing) {
-            if model.showOverview, let raw = model.rawPreview {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Everything the phone sees").font(.caption2).foregroundStyle(.white.opacity(0.9))
-                    Image(decorative: raw, scale: 1).interpolation(.none).resizable()
-                        .aspectRatio(CGFloat(raw.width) / CGFloat(raw.height), contentMode: .fit)
-                        .frame(width: raw.width >= raw.height ? 220 : 130)
-                        .overlay {
-                            // the part other apps get
-                            if model.framing == .fill {
-                                GeometryReader { geo in
-                                    let r = DepthRenderer.cropRect(width: raw.width, height: raw.height, zoom: Float(model.cropZoom),
-                                                                   shiftX: Float(model.cropShiftX), shiftY: Float(model.cropShiftY), output: model.outputSize)
-                                    let k = geo.size.width / CGFloat(raw.width)
-                                    Rectangle().strokeBorder(.white, lineWidth: 1.5)
-                                        .frame(width: CGFloat(r.w) * k, height: CGFloat(r.h) * k)
-                                        .offset(x: CGFloat(r.x) * k, y: CGFloat(r.y) * k)
-                                }
-                            }
-                        }
-                    Text("Red: too near · Blue: too far · Grey: hidden room").font(.system(size: 9)).foregroundStyle(.white.opacity(0.75))
-                }
-                .padding(6)
-                .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 6))
-                .padding(10)
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.15)))
-        .overlay(alignment: .topLeading) { badge("What other apps get · \(model.outputSize.width) × \(model.outputSize.height)", symbol: "video") }
-        .overlay(alignment: .topTrailing) {
-            if model.fps > 0 { badge(String(format: "%.0f fps", model.fps), symbol: nil) }
-        }
-        .overlay { emptyHint }
-        .overlay {
-            if case .countdown(let n) = model.roomState {
-                Text("Step out of view… \(n)").font(.largeTitle.bold()).foregroundStyle(.white)
-                    .padding(18).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
-            } else if case .recording = model.roomState {
-                RoundedRectangle(cornerRadius: 10).strokeBorder(.red, lineWidth: 5)
-                    .overlay(alignment: .top) {
-                        Text("Calibrating the empty room").font(.headline).foregroundStyle(.white)
-                            .padding(8).background(.red, in: Capsule()).padding(12)
-                    }
+    enum Row: CaseIterable {
+        case calibration, range, sensitivity, output
+        var title: String {
+            switch self {
+            case .calibration: return "Calibration"
+            case .range: return "Range"
+            case .sensitivity: return "Sensitivity"
+            case .output: return "Output"
             }
         }
     }
 
-    /// Says why the picture is black when depth is arriving, and offers the fix.
-    @ViewBuilder private var emptyHint: some View {
-        if model.roomState == .none || model.roomState == .ready, model.link != .searching, let reason = model.emptyReason {
-            switch reason {
-            case .tooFar, .tooNear:
-                VStack(spacing: 10) {
-                    Label("Nothing in range", systemImage: "ruler").font(.title3.bold())
-                    Text(reason == .tooFar
-                         ? String(format: "The phone is sending depth, but everything it sees is farther than Farthest (%.1f m).", model.farMeters)
-                         : String(format: "The phone is sending depth, but everything it sees is nearer than Nearest (%.1f m).", model.nearMeters))
-                        .font(.callout).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                    Button("Show the whole room") { model.autoRange = false; model.nearMeters = 0; model.farMeters = 10 }
-                        .buttonStyle(.borderedProminent)
-                }
-                .foregroundStyle(.white)
-                .padding(18).frame(maxWidth: 330)
-                .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 14))
-                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.2)))
-                // clear of the corner view, which sits bottom right
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.top, 54).padding(.leading, 22)
-            case .hidden:
-                VStack {
-                    Spacer()
-                    HStack {
-                        Label("Room hidden. Nobody in view.", systemImage: "person.slash")
-                            .font(.callout).foregroundStyle(.white)
-                            .padding(.horizontal, 12).padding(.vertical, 7)
-                            .background(.black.opacity(0.65), in: Capsule())
-                        Spacer()
-                    }
-                }
-                .padding(12)
-            }
+    private static let rail = DWTone(fill: DW.paper, on: DW.ink)
+
+    private var isReceiving: Bool { if case .receiving = model.link { return true }; return false }
+    private var phoneName: String {
+        switch model.link {
+        case .receiving(let name, _), .connecting(let name): return name
+        case .searching: return "–"
         }
     }
-
-    /// The first thing to look at: is depth arriving, from which phone, over what.
-    @ViewBuilder private var signal: some View {
-        let (color, symbol, title, detail): (Color, String, String, String) = {
-            switch model.link {
-            case .receiving(let name, let via):
-                let how = via.isEmpty ? "" : via.replacingOccurrences(of: " over ", with: "")
-                return (.green, how.contains("cable") ? "cable.connector" : "wifi",
-                        "Receiving depth from \(name)",
-                        [how.isEmpty ? nil : how.prefix(1).uppercased() + how.dropFirst(), model.fps > 0 ? String(format: "%.0f frames a second", model.fps) : nil]
-                            .compactMap { $0 }.joined(separator: " · "))
-            case .connecting(let name):
-                return (.orange, "antenna.radiowaves.left.and.right", "Found \(name), waiting for depth…",
-                        "Keep DepthWire open and in front on the phone.")
-            case .searching:
-                return (.red, "iphone.slash", "No signal from your iPhone",
-                        "Open DepthWire on the iPhone. Both need to be on the same Wi-Fi, or joined by a cable.")
-            }
-        }()
-        HStack(spacing: 12) {
-            Image(systemName: symbol).font(.title2).foregroundStyle(color).frame(width: 30)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline)
-                Text(detail).font(.callout).foregroundStyle(.secondary)
-            }
-            Spacer()
-            Circle().fill(color).frame(width: 12, height: 12)
-        }
-        .padding(.horizontal, 14).padding(.vertical, 10)
-        .frame(maxWidth: .infinity)
-        .background(color.opacity(0.13), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(color.opacity(0.5)))
+    private var connectionInUse: DWConnection.Use {
+        if case .receiving(_, let via) = model.link { return via.contains("cable") ? .ethernet : .wifi }
+        return .wifi
     }
-
-    @ViewBuilder private var status: some View {
-        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 6) {
-            GridRow {
-                Text("Camera").foregroundStyle(.secondary)
-                Text(model.cameraStatus)
-            }
-            if model.extensionStatus != "Installed" {
-                GridRow {
-                    Text("Extension").foregroundStyle(.secondary)
-                    Text(model.extensionStatus)
-                }
-            }
-        }
-        .font(.callout)
-    }
-
-    // MARK: setup
-
-    @ViewBuilder private var distance: some View {
-        section("2", "Choose the area", "Tell the phone how near and how far to look. Everything outside that is ignored.") {
-            Group {
-                meterSlider("Nearest", value: $model.nearMeters, range: 0...3)
-                meterSlider("Farthest", value: $model.farMeters, range: 0.5...10)
-            }
-            .disabled(model.autoRange)
-            expander("More options", isExpanded: $showAreaOptions) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Toggle("Set the distances for me", isOn: $model.autoRange)
-                            .help("Fits the distances to the people in view, or to the whole scene when nobody is.")
-                        if let range = model.autoRangeMeters {
-                            Text(String(format: "%.1f to %.1f m", range.near, range.far))
-                                .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                    }
-                    Text("Which part of the picture").font(.subheadline.weight(.semibold)).padding(.top, 4)
-                    Group {
-                        plainSlider("Zoom in", value: $model.cropZoom, range: 1...3, format: "%.1f×")
-                        plainSlider("Left / right", value: $model.cropShiftX, range: -1...1, format: "%+.2f")
-                        plainSlider("Up / down", value: $model.cropShiftY, range: -1...1, format: "%+.2f")
-                    }
-                    .disabled(model.framing != .fill)
-                    Text(model.framing == .fill ? "The white outline in the corner view shows the part other apps get."
-                                                : "Turn off “Show the whole picture with black bars” under Advanced to crop.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private var emptyRoom: some View {
-        section("1A", "Calibrate", "Step out, and DepthWire learns what the room looks like empty. After that it only shows people and things that weren't there. Works in the dark.", highlighted: true) {
-            Button(action: model.recordEmptyRoom) {
-                Label(recordTitle, systemImage: recordBusy ? "hourglass" : "scope")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.extraLarge)
-            .keyboardShortcut(.defaultAction)
-            .disabled(recordBusy)
-            Label(roomCaption, systemImage: model.roomState == .ready ? "checkmark.circle.fill" : "info.circle")
-                .font(.callout)
-                .foregroundStyle(model.roomState == .ready ? Color.green : Color.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if model.roomState == .ready || model.peopleFromCamera {
-                Toggle("Hide the empty room", isOn: $model.hideRoom)
-            }
-            if model.hideRoom && (model.roomState == .ready || model.peopleFromCamera) {
-                HStack {
-                    Text("Sensitivity").frame(width: 84, alignment: .leading)
-                    Slider(value: $model.thresholdCentimeters, in: 3...60)
-                    Text(String(format: "%.0f cm", model.thresholdCentimeters))
-                        .font(.callout.monospacedDigit()).frame(width: 52, alignment: .trailing)
-                }
-                .help("How far in front of the calibrated room something has to be before it shows. Lower catches more, higher ignores more noise.")
-                Text(model.playerCount == 1 ? "1 person in view" : "\(model.playerCount) people in view")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
-        }
-        section("1B", "Reset calibration", "Forget the empty room and show everything again. Use this if you move the phone or change rooms.") {
-            Button(action: model.clearEmptyRoom) {
-                Label("Reset calibration", systemImage: "arrow.counterclockwise")
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-            }
-            .controlSize(.large)
-            .disabled(model.roomState != .ready)
-            if model.roomState != .ready {
-                Text("Nothing to reset yet.").font(.caption).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private var recordBusy: Bool {
+    private var isCalibrating: Bool {
         switch model.roomState {
         case .countdown, .recording: return true
         default: return false
         }
     }
+    private var cameraIsConnected: Bool { model.cameraStatus.hasPrefix("“") }
 
-    private var recordTitle: String {
-        switch model.roomState {
-        case .none: return "Calibrate"
-        case .countdown(let n): return "Step out of view… \(n)"
-        case .recording(let percent): return "Calibrating… \(percent)%"
-        case .ready: return "Calibrate again"
+    var body: some View {
+        HStack(spacing: 0) {
+            pictureSide.frame(width: 840)
+            rail.frame(width: 440)
+        }
+        .frame(width: 1280)
+        .frame(minHeight: 708, maxHeight: .infinity)
+        .ignoresSafeArea()
+        .onAppear { if isReceiving, step == .connect { step = .calibrate } }
+        .onChange(of: model.link) { _, _ in
+            if isReceiving, step == .connect { step = .calibrate }
+        }
+        .onChange(of: model.roomState) { old, new in
+            // a calibration that just finished moves setup on by itself
+            if case .recording = old, new == .ready, !setupDone, step == .calibrate { step = .adjust }
         }
     }
 
-    private var roomCaption: String {
-        switch model.roomState {
-        case .none: return "Not calibrated yet. Press Calibrate, then you have 3 seconds to step out of view."
-        case .countdown, .recording: return "Stay out of view. Almost done…"
-        case .ready: return "Calibrated. Do it again if the phone or the furniture moves."
+    // MARK: the picture
+
+    private var pictureSide: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            DWLockup(color: Color(white: 0.72), fill: DW.ink)
+                .padding(.leading, 78)
+                .frame(height: 40)
+            feed
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 24)
+            belowFeed.padding(24)
+            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(DW.ink)
     }
 
-    @ViewBuilder private var look: some View {
-        section("3", "Set the output", "What other apps get: the colors, the size, and which way round.") {
-            Picker("Colors", selection: $model.palette) {
-                ForEach(DepthRenderer.Palette.allCases) { Text($0.rawValue).tag($0) }
+    /// Exactly what the virtual camera sends to other apps: the frame including any bars.
+    @ViewBuilder private var feed: some View {
+        ZStack {
+            if let preview = model.preview, model.link != .searching {
+                Image(decorative: preview, scale: 1).resizable()
+            } else {
+                Color.black.overlay {
+                    VStack(spacing: 14) {
+                        DWMark(height: 56, on: Color(white: 0.42), fill: .black)
+                        Text("No depth from phone").font(.system(size: 13, weight: .medium)).foregroundStyle(.white)
+                    }
+                }
             }
-            .pickerStyle(.segmented)
-            Toggle("Give each person their own color", isOn: $model.playerColors)
-                .disabled(!model.hideRoom)
-            Divider().padding(.vertical, 2)
-            Picker("Size", selection: $model.sizeIndex) {
+        }
+        .aspectRatio(CGFloat(model.outputSize.width) / CGFloat(model.outputSize.height), contentMode: .fit)
+        .frame(maxHeight: 446)
+        .overlay { if isCalibrating { Color.black.opacity(0.45) } }
+        .overlay { DWBrackets(color: isCalibrating ? DW.signal : .white).padding(10) }
+        .overlay(alignment: .topLeading) {
+            DWPill(text: "What other apps get · \(model.outputSize.width) × \(model.outputSize.height)").padding(22)
+        }
+        .overlay(alignment: .topTrailing) {
+            if model.fps > 0 { DWPill(text: String(format: "%.0f fps", model.fps)).padding(22) }
+        }
+        .overlay(alignment: .bottomLeading) {
+            if isReceiving {
+                DWPill(text: model.hideRoom
+                           ? (model.playerCount == 1 ? "1 person in view" : "\(model.playerCount) people in view")
+                           : "\(phoneName) · \(connectionInUse == .ethernet ? "Ethernet" : "Wi-Fi")",
+                       symbol: model.hideRoom ? nil : (connectionInUse == .ethernet ? "cable.connector" : "wifi"))
+                    .padding(22)
+            }
+        }
+        .overlay { emptyHint }
+        .overlay { if model.phoneUpright, model.link != .searching { uprightWarning } }
+        .overlay {
+            if case .countdown(let n) = model.roomState {
+                VStack(spacing: 10) {
+                    Text("\(n)").font(.system(size: 150, weight: .bold)).foregroundStyle(.white)
+                    DWPill(text: "Step out of view")
+                }
+            } else if case .recording(let percent) = model.roomState {
+                DWPill(text: "Recording the empty room · \(percent)%")
+            }
+        }
+        .overlay { if isCalibrating { Rectangle().strokeBorder(DW.signal, lineWidth: 3) } }
+    }
+
+    /// Covers the picture while the phone is held upright: that isn't a picture to build on.
+    private var uprightWarning: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "rectangle.portrait.rotate").font(.system(size: 40)).foregroundStyle(DW.signal)
+            DWStateWord(text: "Turn the phone\nsideways", size: 40, color: .white, alignment: .center)
+            Text("The phone is upright. DepthWire works in landscape.")
+                .font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.8))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.black.opacity(0.82))
+    }
+
+    /// Says why the picture is black when depth is arriving, and offers the fix.
+    @ViewBuilder private var emptyHint: some View {
+        if !model.phoneUpright, model.roomState == .none || model.roomState == .ready, model.link != .searching, let reason = model.emptyReason {
+            switch reason {
+            case .tooFar, .tooNear:
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Nothing in range", systemImage: "ruler").font(.system(size: 17, weight: .bold))
+                    Text(reason == .tooFar
+                         ? String(format: "The phone is sending depth, but everything it sees is farther than Farthest (%.1f m).", model.farMeters)
+                         : String(format: "The phone is sending depth, but everything it sees is nearer than Nearest (%.1f m).", model.nearMeters))
+                        .font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
+                    Button("Show the whole room") { model.autoRange = false; model.nearMeters = 0; model.farMeters = 10 }
+                        .buttonStyle(DWButtonStyle(tone: .problem))
+                }
+                .foregroundStyle(.white)
+                .padding(18).frame(maxWidth: 330, alignment: .leading)
+                .background(.black.opacity(0.75))
+                .overlay(Rectangle().strokeBorder(.white.opacity(0.35)))
+            case .hidden:
+                EmptyView()   // the pill at the bottom left already says nobody is in view
+            }
+        }
+    }
+
+    @ViewBuilder private var belowFeed: some View {
+        HStack(alignment: .top, spacing: 20) {
+            if model.showOverview, let raw = model.rawPreview, model.link != .searching {
+                Image(decorative: raw, scale: 1).interpolation(.none).resizable()
+                    .aspectRatio(CGFloat(raw.width) / CGFloat(raw.height), contentMode: .fit)
+                    .frame(width: raw.width >= raw.height ? 200 : 112)
+                    .overlay {
+                        // the part other apps get
+                        if model.framing == .fill {
+                            GeometryReader { geo in
+                                let r = DepthRenderer.cropRect(width: raw.width, height: raw.height, zoom: Float(model.cropZoom),
+                                                               shiftX: Float(model.cropShiftX), shiftY: Float(model.cropShiftY), output: model.outputSize)
+                                let k = geo.size.width / CGFloat(raw.width)
+                                Rectangle().strokeBorder(.white, lineWidth: 1.5)
+                                    .frame(width: CGFloat(r.w) * k, height: CGFloat(r.h) * k)
+                                    .offset(x: CGFloat(r.x) * k, y: CGFloat(r.y) * k)
+                            }
+                        }
+                    }
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                if model.showOverview, model.rawPreview != nil, model.link != .searching {
+                    DWLabel("Everything the phone sees", color: .white, opacity: 0.9)
+                    Text("White outline: the part other apps get\nRed: too near · Blue: too far · Grey: hidden room")
+                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+                        .padding(.bottom, 14)
+                }
+                Text(!cameraIsConnected ? "Waiting for the camera extension"
+                     : model.link == .searching ? "Camera “\(CameraConstants.deviceName)” has no depth"
+                     : "Camera “\(CameraConstants.deviceName)” is live")
+                    .font(.system(size: 19, weight: .semibold)).foregroundStyle(.white)
+                Text(!cameraIsConnected && model.extensionStatus != "Installed" ? model.extensionStatus
+                     : "Pick it as the camera in TouchDesigner or any app.")
+                    .font(.system(size: 12)).foregroundStyle(.white.opacity(0.55))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // MARK: the rail
+
+    private var rail: some View {
+        let tone = isCalibrating && !showSettings ? DWTone.active : Self.rail
+        return VStack(alignment: .leading, spacing: 0) {
+            if showSettings { settingsRail } else if setupDone && !isCalibrating { liveRail } else { setupRail(tone) }
+        }
+        .padding(.horizontal, 24).padding(.top, 20).padding(.bottom, 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(tone.fill)
+        .environment(\.colorScheme, .light)
+        .tint(DW.ink)
+    }
+
+    private func head<Leading: View, Trailing: View>(_ tone: DWTone, @ViewBuilder leading: () -> Leading,
+                                                    @ViewBuilder trailing: () -> Trailing) -> some View {
+        VStack(spacing: 12) {
+            HStack {
+                leading()
+                Spacer()
+                trailing()
+            }
+            .frame(height: 32)
+            DWRule(color: tone.on)
+        }
+    }
+
+    private func stateBlock(_ tone: DWTone, symbol: String?, word: String, size: CGFloat = 52, note: String?) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Group {
+                if let symbol {
+                    Image(systemName: symbol).font(.system(size: 22, weight: .regular)).foregroundStyle(tone.on)
+                } else {
+                    DWMark(height: 30, on: tone.on, fill: tone.fill)
+                }
+            }
+            .frame(height: 30)
+            DWStateWord(text: word, size: size, color: tone.on).padding(.top, 8)
+            if let note {
+                Text(note).font(.system(size: 14)).foregroundStyle(tone.on)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 8)
+            }
+        }
+    }
+
+    // MARK: setup
+
+    @ViewBuilder private func setupRail(_ tone: DWTone) -> some View {
+        head(tone) {
+            HStack(spacing: -1) {
+                ForEach(Step.allCases, id: \.self) { item in
+                    Button { step = item } label: {
+                        Label("\(item.rawValue + 1)  \(item.title)", systemImage: item.symbol)
+                    }
+                    .buttonStyle(DWButtonStyle(tone: tone, filled: item == step))
+                    .disabled(isCalibrating)
+                }
+            }
+        } trailing: { EmptyView() }
+        Group {
+            switch isCalibrating ? Step.calibrate : step {
+            case .connect: connectStep(tone)
+            case .calibrate: calibrateStep(tone)
+            case .adjust: adjustStep(tone)
+            }
+        }
+        .padding(.top, 14)
+    }
+
+    @ViewBuilder private func connectStep(_ tone: DWTone) -> some View {
+        switch model.link {
+        case .searching:
+            stateBlock(tone, symbol: "iphone.slash", word: "No depth\nfrom phone",
+                       note: "Open DepthWire on the iPhone. Same Wi-Fi by default, or join them with an Ethernet cable.")
+            if model.phoneStatus.hasPrefix("Bonjour") {
+                Text(model.phoneStatus).font(.system(size: 12)).foregroundStyle(DW.signal)
+                    .fixedSize(horizontal: false, vertical: true).padding(.top, 8)
+            }
+        case .connecting(let name):
+            stateBlock(tone, symbol: "antenna.radiowaves.left.and.right", word: "Waiting\nfor depth",
+                       note: "Found \(name). Keep DepthWire open and in front on the phone.")
+        case .receiving:
+            stateBlock(tone, symbol: nil, word: "Receiving depth\nfrom phone", size: 44, note: nil)
+        }
+        Spacer(minLength: 16)
+        DWConnection(inUse: connectionInUse, carrying: isReceiving, tone: tone)
+        if isReceiving { DWFact(label: "Phone", value: phoneName, tone: tone).padding(.top, 6) }
+        Button(isReceiving ? "Next" : "Waiting for iPhone…") { step = .calibrate }
+            .buttonStyle(DWButtonStyle(tone: tone, filled: isReceiving, large: true))
+            .disabled(!isReceiving)
+            .padding(.top, 14)
+    }
+
+    @ViewBuilder private func calibrateStep(_ tone: DWTone) -> some View {
+        switch model.roomState {
+        case .countdown(let n):
+            stateBlock(tone, symbol: "timer", word: "Calibrating",
+                       note: "Step out of view. Recording the empty room in \(n) second\(n == 1 ? "" : "s").")
+            Spacer(minLength: 16)
+            DWHairline(color: tone.on)
+            DWFact(label: "Recording", value: "Starts in \(n) s", tone: tone)
+        case .recording(let percent):
+            stateBlock(tone, symbol: "timer", word: "Calibrating",
+                       note: "Recording the empty room. Stay out of view until it's done.")
+            Spacer(minLength: 16)
+            DWHairline(color: tone.on)
+            DWFact(label: "Recording", value: "\(percent)%", tone: tone)
+        case .none, .ready:
+            stateBlock(tone, symbol: "viewfinder", word: "Calibrate",
+                       note: "Step out of view. DepthWire learns the empty room, then shows only people. Works in the dark.")
+            Spacer(minLength: 16)
+            DWConnection(inUse: connectionInUse, carrying: isReceiving, tone: tone)
+            DWFact(label: "Phone", value: phoneName, tone: tone).padding(.top, 6)
+            Button { model.recordEmptyRoom() } label: {
+                Label(model.roomState == .ready ? "Calibrate again" : "Calibrate", systemImage: "viewfinder")
+            }
+            .buttonStyle(DWButtonStyle(tone: tone, large: true))
+            .keyboardShortcut(.defaultAction)
+            .disabled(!isReceiving || model.phoneUpright)
+            .padding(.top, 14)
+            Button { step = .adjust } label: {
+                DWLabel(model.roomState == .ready ? "Keep this calibration" : "Skip · show everything", color: tone.on)
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 10)
+        }
+    }
+
+    @ViewBuilder private func adjustStep(_ tone: DWTone) -> some View {
+        stateBlock(tone, symbol: "slider.horizontal.3", word: "Adjust", note: nil)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                DWHairline()
+                calibrationControls
+                rangeControls
+                if model.hideRoom { sensitivityControls }
+                outputControls
+            }
+        }
+        .scrollIndicators(.hidden)
+        .padding(.top, 14)
+        Button {
+            setupDone = true
+            openRow = nil
+        } label: {
+            Label("Finish setup", systemImage: "dot.radiowaves.left.and.right")
+        }
+        .buttonStyle(DWButtonStyle(tone: tone, large: true))
+        .padding(.top, 14)
+    }
+
+    // MARK: live
+
+    @ViewBuilder private var liveRail: some View {
+        let tone = Self.rail
+        head(tone) { DWLockup() } trailing: {
+            Button { showSettings = true } label: { Label("Settings", systemImage: "slider.horizontal.3") }
+                .buttonStyle(DWButtonStyle(tone: tone))
+        }
+        TimelineView(.periodic(from: .now, by: 1)) { clock in statusCard(now: clock.date) }
+            .padding(.top, 14)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                DWHairline()
+                ForEach(Row.allCases, id: \.self) { row in
+                    if row != .sensitivity || model.hideRoom { foldedRow(row) }
+                }
+            }
+        }
+        .scrollIndicators(.hidden)
+        .padding(.top, 18)
+        .disabled(locked)
+        .opacity(locked ? 0.5 : 1)
+        HStack {
+            DWLabel(locked ? "Controls are locked" : "Click a line to adjust")
+            Spacer()
+            Button(locked ? "Unlock controls" : "Lock controls") {
+                locked.toggle()
+                if locked { openRow = nil }
+            }
+            .buttonStyle(DWButtonStyle(tone: tone, filled: false))
+        }
+        .padding(.top, 12)
+    }
+
+    private func statusCard(now: Date) -> some View {
+        let tone: DWTone, symbol: String?, word: String, note: String?
+        switch model.link {
+        case .receiving where model.phoneUpright:
+            (tone, symbol, word, note) = (.problem, "rectangle.portrait.rotate", "Turn the phone\nsideways",
+                                          "The phone is upright. DepthWire works in landscape.")
+        case .receiving:
+            (tone, symbol, word, note) = (.active, nil, "Receiving depth\nfrom phone", nil)
+        case .connecting(let name):
+            (tone, symbol, word, note) = (.plain, "antenna.radiowaves.left.and.right", "Waiting\nfor depth",
+                                          "Found \(name). Keep DepthWire open and in front on the phone.")
+        case .searching:
+            (tone, symbol, word, note) = (.problem, "exclamationmark.triangle", "No depth\nfrom phone",
+                                          "Still looking. It reconnects by itself when the phone is back. Check the phone is awake and on the network.")
+        }
+        let since = model.receivingSince ?? model.lostSince
+        let time = since.map { "Since " + $0.formatted(date: .omitted, time: .shortened) } ?? ""
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                DWLabel("Status", color: tone.on, opacity: 1)
+                Spacer()
+                DWLabel(time, color: tone.on, opacity: 1)
+            }
+            stateBlock(tone, symbol: symbol, word: word, size: 38, note: note).padding(.top, 8)
+            DWHairline(color: tone.on).padding(.top, 12)
+            HStack(alignment: .top, spacing: 16) {
+                if isReceiving {
+                    bigFact("Phone", phoneName, tone)
+                    bigFact("Rate", String(format: "%.0f fps", model.fps), tone)
+                } else {
+                    bigFact("Last frame", model.lostSince.map { "\(Int(now.timeIntervalSince($0))) s ago" } ?? "–", tone)
+                    bigFact("Was running", model.lastRun.map(DW.clock) ?? "–", tone)
+                }
+            }
+            .padding(.vertical, 8)
+            if isReceiving {
+                DWHairline(color: tone.on)
+                HStack(alignment: .top, spacing: 16) {
+                    bigFact("People", !model.hideRoom ? "Room shown" : model.playerCount == 1 ? "1 in view" : "\(model.playerCount) in view", tone)
+                    bigFact("Running", DW.clock(now.timeIntervalSince(model.receivingSince ?? now)), tone)
+                }
+                .padding(.vertical, 8)
+            }
+            DWHairline(color: tone.on).padding(.bottom, 10)
+            DWConnection(inUse: connectionInUse, carrying: isReceiving, tone: tone)
+        }
+        .padding(.horizontal, 18).padding(.vertical, 16)
+        .dwCard(tone)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func bigFact(_ label: String, _ value: String, _ tone: DWTone) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            DWLabel(label, color: tone.on)
+            Text(value).font(.system(size: 17, weight: .semibold).monospacedDigit()).foregroundStyle(tone.on)
+                .lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func summary(_ row: Row) -> String {
+        switch row {
+        case .calibration:
+            return model.roomState != .ready ? "Not calibrated" : model.hideRoom ? "Done · room hidden" : "Done · room shown"
+        case .range:
+            if model.autoRange { return "Automatic" }
+            return String(format: "%.1f to %.1f m", model.nearMeters, model.farMeters)
+        case .sensitivity:
+            return String(format: "%.0f cm", model.thresholdCentimeters)
+        case .output:
+            return "\(model.palette.rawValue) · \(model.outputSize.width) × \(model.outputSize.height)"
+        }
+    }
+
+    @ViewBuilder private func foldedRow(_ row: Row) -> some View {
+        let open = openRow == row
+        Button { openRow = open ? nil : row } label: {
+            HStack {
+                DWLabel(row.title)
+                Spacer(minLength: 8)
+                Text(summary(row)).font(.system(size: 13, weight: .semibold).monospacedDigit()).foregroundStyle(DW.ink)
+                Image(systemName: open ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(DW.ink)
+            }
+            .padding(.vertical, 9)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        if open {
+            Group {
+                switch row {
+                case .calibration: calibrationControls
+                case .range: rangeControls
+                case .sensitivity: sensitivityControls
+                case .output: outputControls
+                }
+            }
+            .padding(.leading, 12)
+        }
+        DWHairline()
+    }
+
+    // MARK: controls
+
+    @ViewBuilder private var calibrationControls: some View {
+        controlRow("Calibration") {
+            HStack(spacing: 6) {
+                Text(model.roomState == .ready ? "Done" : "None")
+                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(DW.ink)
+                Button(model.roomState == .ready ? "Redo" : "Calibrate") { model.recordEmptyRoom() }
+                    .buttonStyle(DWButtonStyle(tone: Self.rail, filled: model.roomState != .ready))
+                    .disabled(!isReceiving)
+                Button("Reset") { model.clearEmptyRoom() }
+                    .buttonStyle(DWButtonStyle(tone: Self.rail, filled: false))
+                    .disabled(model.roomState != .ready)
+            }
+        }
+        if model.roomState == .ready || model.peopleFromCamera {
+            controlRow("Hide the empty room") { DWSegment(isOn: $model.hideRoom, tone: Self.rail) }
+        }
+    }
+
+    @ViewBuilder private var rangeControls: some View {
+        sliderRow("Nearest", String(format: "%.1f m", model.nearMeters), $model.nearMeters, 0...3)
+            .disabled(model.autoRange)
+        sliderRow("Farthest", String(format: "%.1f m", model.farMeters), $model.farMeters, 0.5...10)
+            .disabled(model.autoRange)
+    }
+
+    @ViewBuilder private var sensitivityControls: some View {
+        sliderRow("Sensitivity", String(format: "%.0f cm", model.thresholdCentimeters), $model.thresholdCentimeters, 3...60)
+            .help("How far in front of the calibrated room something has to be before it shows. Lower catches more, higher ignores more noise.")
+    }
+
+    @ViewBuilder private var outputControls: some View {
+        controlRow("Colours") {
+            DWSegment(options: DepthRenderer.Palette.allCases.map { ($0, $0.rawValue) }, selection: $model.palette, tone: Self.rail)
+        }
+        controlRow("Size") {
+            Picker("", selection: $model.sizeIndex) {
                 ForEach(CameraConstants.sizes.indices, id: \.self) { i in
                     Text(Self.sizeName(CameraConstants.sizes[i])).tag(i)
                 }
             }
+            .labelsHidden().fixedSize()
             .help("The size of the picture other apps get. Pick the same size in the other app; if it asks for a different one, the picture is fitted into that with black bars.")
-            HStack(spacing: 18) {
-                Toggle("Flip left ↔ right", isOn: $model.flipX)
-                Toggle("Flip up ↕ down", isOn: $model.flipY)
+        }
+        controlRow("Flip") {
+            HStack(spacing: 6) {
+                flipButton("Left / right", $model.flipX)
+                flipButton("Up / down", $model.flipY)
             }
         }
+    }
+
+    private func flipButton(_ title: String, _ isOn: Binding<Bool>) -> some View {
+        Button { isOn.wrappedValue.toggle() } label: {
+            Text(title.uppercased()).font(.system(size: 9.5, weight: .medium, design: .monospaced)).tracking(0.5)
+                .foregroundStyle(isOn.wrappedValue ? DW.paper : DW.ink)
+                .padding(.horizontal, 9).padding(.vertical, 6)
+                .background(isOn.wrappedValue ? DW.ink : Color.clear)
+                .overlay(Rectangle().strokeBorder(DW.ink, lineWidth: 1))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private static func sizeName(_ size: (width: Int32, height: Int32)) -> String {
@@ -678,171 +951,154 @@ struct ContentView: View {
         return "\(size.width) × \(size.height)  (\(shape))"
     }
 
-    @ViewBuilder private var advanced: some View {
-        expander("Advanced", isExpanded: $showAdvanced, card: true) {
-            VStack(alignment: .leading, spacing: 12) {
-                Toggle("Show everything the phone sees in the corner", isOn: $model.showOverview)
+    private func controlRow<Control: View>(_ label: String, @ViewBuilder control: () -> Control) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                DWLabel(label)
+                Spacer(minLength: 8)
+                control()
+            }
+            .frame(minHeight: 38)
+            DWHairline(opacity: 0.25)
+        }
+    }
+
+    private func sliderRow(_ label: String, _ value: String, _ binding: Binding<Double>, _ range: ClosedRange<Double>,
+                           step: Double? = nil) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                DWLabel(label)
+                Spacer(minLength: 8)
+                Text(value).font(.system(size: 13, weight: .semibold).monospacedDigit()).foregroundStyle(DW.ink)
+            }
+            .padding(.top, 9)
+            Group {
+                if let step { Slider(value: binding, in: range, step: step) } else { Slider(value: binding, in: range) }
+            }
+            .controlSize(.small)
+            .padding(.bottom, 5)
+            DWHairline(opacity: 0.25)
+        }
+    }
+
+    // MARK: settings
+
+    @ViewBuilder private var settingsRail: some View {
+        let tone = Self.rail
+        head(tone) {
+            Button { showSettings = false } label: { Label("Back", systemImage: "chevron.left") }
+                .buttonStyle(DWButtonStyle(tone: tone))
+        } trailing: {
+            Button("Reset all") { model.resetToDefaults() }
+                .buttonStyle(DWButtonStyle(tone: tone, filled: false))
+                .help("Puts every slider and switch back to how DepthWire first opens. Your calibration is kept.")
+        }
+        HStack(spacing: 10) {
+            Image(systemName: "slider.horizontal.3").font(.system(size: 22))
+            DWStateWord(text: "Settings", size: 36)
+        }
+        .foregroundStyle(DW.ink)
+        .padding(.top, 12).padding(.bottom, 4)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                group("Connection")
+                controlRow("Use") {
+                    Text("Wi-Fi, or Ethernet when plugged in").font(.system(size: 12)).foregroundStyle(DW.ink)
+                }
+
+                group("Picture")
+                controlRow("Noise filter") {
+                    DWSegment(options: DepthPreprocessor.ConfidenceLevel.allCases.map { ($0, $0.label) },
+                              selection: $model.minConfidence, tone: tone)
+                        .help("Drops readings the LiDAR is unsure about: shiny or dark surfaces, far walls, edges.")
+                }
+                sliderRow("Steadiness", model.smoothing == 0 ? "Off" : String(format: "%.0f%%", model.smoothing * 100),
+                          $model.smoothing, 0...0.9)
+                    .help("Averages each point over time to stop flicker. Higher is steadier but a little slower to react.")
+                controlRow("Corner view") { DWSegment(isOn: $model.showOverview, tone: tone) }
                     .help("A small view of the phone's whole picture, with what's too near, too far or hidden marked. Other apps never see it.")
-                Toggle("Show the whole picture with black bars", isOn: Binding(
-                    get: { model.framing == .fit }, set: { model.framing = $0 ? .fit : .fill }))
-                    .help("Other apps get the phone's whole picture with black bars at the sides, instead of a cropped picture that fills the frame.")
-                Divider()
-                Picker("Noise filter", selection: $model.minConfidence) {
-                    ForEach(DepthPreprocessor.ConfidenceLevel.allCases) { Text($0.label).tag($0) }
+                controlRow("Black bars, whole picture") {
+                    DWSegment(isOn: Binding(get: { model.framing == .fit }, set: { model.framing = $0 ? .fit : .fill }), tone: tone)
                 }
-                .pickerStyle(.segmented)
-                .help("Drops readings the LiDAR is unsure about: shiny or dark surfaces, far walls, edges.")
-                HStack {
-                    Text("Steadiness").frame(width: 84, alignment: .leading)
-                    Slider(value: $model.smoothing, in: 0...0.9)
-                    Text(model.smoothing == 0 ? "Off" : String(format: "%.0f%%", model.smoothing * 100))
-                        .font(.callout.monospacedDigit()).frame(width: 52, alignment: .trailing)
+                .help("Other apps get the phone's whole picture with black bars at the sides, instead of a cropped picture that fills the frame.")
+                controlRow("Set the distances for me") { DWSegment(isOn: $model.autoRange, tone: tone) }
+                    .help("Fits the distances to the people in view, or to the whole scene when nobody is.")
+                Group {
+                    sliderRow("Zoom in", String(format: "%.1f×", model.cropZoom), $model.cropZoom, 1...3)
+                    sliderRow("Shift left / right", String(format: "%+.2f", model.cropShiftX), $model.cropShiftX, -1...1)
+                    sliderRow("Shift up / down", String(format: "%+.2f", model.cropShiftY), $model.cropShiftY, -1...1)
                 }
-                .help("Averages each point over time to stop flicker. Higher is steadier but a little slower to react.")
-                Picker("Find people with", selection: $model.peopleFromCamera) {
-                    Text("The recorded room").tag(false)
-                    Text("The phone's camera").tag(true)
+                .disabled(model.framing != .fill)
+
+                group("People")
+                controlRow("Find people with") {
+                    DWSegment(options: [(false, "Room"), (true, "Camera")], selection: $model.peopleFromCamera, tone: tone)
                 }
-                .pickerStyle(.segmented)
                 if model.peopleFromCamera {
-                    Text(model.hasPersonMask ? "Uses the phone's color camera to find people. Needs decent light."
+                    Text(model.hasPersonMask ? "Uses the phone's colour camera to find people. Needs decent light."
                                              : "The phone isn't sending a person mask yet.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.system(size: 11)).foregroundStyle(DW.mute).padding(.vertical, 6)
                 }
-                Toggle("Let the recorded room adapt to slow changes", isOn: $model.adaptBackground)
+                controlRow("Room adapts to slow changes") { DWSegment(isOn: $model.adaptBackground, tone: tone) }
                     .help("Moved furniture slowly blends into the recorded room instead of showing up as a person.")
-                Divider()
-                cropControls
-                Divider()
-                HStack {
-                    Button("Reinstall camera") { model.reinstallExtension() }
-                    Button("Remove camera") { model.removeExtension() }
+                controlRow("A colour per person") { DWSegment(isOn: $model.playerColors, tone: tone) }
+                    .disabled(!model.hideRoom)
+                controlRow("Room box, keep one part") { DWSegment(isOn: $model.crop.enabled, tone: tone) }
+                if model.crop.enabled { cropControls }
+
+                group("Virtual camera")
+                HStack(spacing: -1) {
+                    Button("Reinstall") { model.reinstallExtension() }
+                        .buttonStyle(DWButtonStyle(tone: tone, filled: false, large: true))
+                    Button("Remove") { model.removeExtension() }
+                        .buttonStyle(DWButtonStyle(tone: tone, filled: false, large: true))
                 }
-                .controlSize(.small)
+                .padding(.top, 8)
                 .help("Installs or removes the “\(CameraConstants.deviceName)” virtual camera.")
+                if model.extensionStatus != "Installed" {
+                    Text(model.extensionStatus).font(.system(size: 11)).foregroundStyle(DW.mute).padding(.top, 6)
+                }
+
+                group("Setup")
+                Button("Run setup again") {
+                    setupDone = false
+                    step = isReceiving ? .calibrate : .connect
+                    showSettings = false
+                }
+                .buttonStyle(DWButtonStyle(tone: tone, filled: false, large: true))
+                .padding(.top, 8)
             }
         }
+        .scrollIndicators(.hidden)
+    }
+
+    private func group(_ title: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            DWLabel(title, opacity: 1)
+            DWHairline()
+        }
+        .padding(.top, 16)
     }
 
     @ViewBuilder private var cropControls: some View {
-        Toggle("Room box: keep only one part of the room", isOn: $model.crop.enabled)
-        if model.crop.enabled {
-            VStack(spacing: 2) {
-                feetSlider("Phone height", value: $model.crop.phoneHeightFeet, range: 0...10)
-                if let tilt = model.phoneTilt {
-                    HStack {
-                        Text("Phone tilt").frame(width: 84, alignment: .leading)
-                        Text(String(format: "%.0f°, measured by the phone", tilt)).foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                } else {
-                    degreeSlider("Phone tilt", value: $model.crop.phoneTiltDegrees, range: -45...45)
-                }
-                feetSlider("Near", value: $model.crop.nearFeet, range: 0...20)
-                feetSlider("Far", value: $model.crop.farFeet, range: 1...20)
-                feetSlider("Left", value: $model.crop.leftFeet, range: 0...15)
-                feetSlider("Right", value: $model.crop.rightFeet, range: 0...15)
-                feetSlider("Floor", value: $model.crop.floorFeet, range: 0...6)
-                feetSlider("Top", value: $model.crop.topFeet, range: 1...12)
+        sliderRow("Phone height", String(format: "%.1f ft", model.crop.phoneHeightFeet), $model.crop.phoneHeightFeet, 0...10, step: 0.1)
+        if let tilt = model.phoneTilt {
+            controlRow("Phone tilt") {
+                Text(String(format: "%.0f°, measured by the phone", tilt)).font(.system(size: 12)).foregroundStyle(DW.ink)
             }
-            .font(.callout)
-            CropPlot(title: "From the side: floor at the bottom, phone at the left", points: model.cropPoints, crop: model.crop, side: true)
-            CropPlot(title: "From above: phone at the left", points: model.cropPoints, crop: model.crop, side: false)
+        } else {
+            sliderRow("Phone tilt", String(format: "%.1f°", model.crop.phoneTiltDegrees), $model.crop.phoneTiltDegrees, -45...45, step: 0.5)
         }
-    }
-
-    // MARK: pieces
-
-    private func section<Content: View>(_ number: String, _ title: String, _ explanation: String, highlighted: Bool = false,
-                                        @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(number).font(.callout.bold()).padding(.horizontal, number.count > 1 ? 7 : 0)
-                    .frame(minWidth: 24, minHeight: 24)
-                    .background(Color.accentColor, in: Capsule()).foregroundStyle(.white)
-                Text(title).font(.title3.weight(.semibold))
-            }
-            Text(explanation).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            content()
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(highlighted ? Color.accentColor.opacity(0.14) : Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(highlighted ? Color.accentColor.opacity(0.55) : Color.white.opacity(0.08)))
-    }
-
-    /// A section that opens and closes; the whole row is the button, not just the arrow.
-    private func expander<Content: View>(_ title: String, isExpanded: Binding<Bool>, card: Bool = false,
-                                         @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.15)) { isExpanded.wrappedValue.toggle() }
-            } label: {
-                HStack {
-                    Text(title).font(.callout.weight(.medium))
-                    Spacer()
-                    Image(systemName: "chevron.down")
-                        .rotationEffect(.degrees(isExpanded.wrappedValue ? 180 : 0))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 12).padding(.vertical, 9)
-                .frame(maxWidth: .infinity)
-                .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
-                .contentShape(RoundedRectangle(cornerRadius: 9))
-            }
-            .buttonStyle(.plain)
-            if isExpanded.wrappedValue {
-                content().padding(.horizontal, card ? 4 : 0)
-            }
-        }
-    }
-
-    private func meterSlider(_ label: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
-        HStack {
-            Text(label).frame(width: 84, alignment: .leading)
-            Slider(value: value, in: range)
-            Text(String(format: "%.1f m", value.wrappedValue))
-                .font(.callout.monospacedDigit()).frame(width: 52, alignment: .trailing)
-        }
-    }
-
-    private func plainSlider(_ label: String, value: Binding<Double>, range: ClosedRange<Double>, format: String) -> some View {
-        HStack {
-            Text(label).frame(width: 84, alignment: .leading)
-            Slider(value: value, in: range)
-            Text(String(format: format, value.wrappedValue))
-                .font(.callout.monospacedDigit()).frame(width: 52, alignment: .trailing)
-        }
-    }
-
-    private func feetSlider(_ label: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
-        HStack {
-            Text(label).frame(width: 84, alignment: .leading)
-            Slider(value: value, in: range, step: 0.1)
-            Text(String(format: "%.1f ft", value.wrappedValue))
-                .monospacedDigit().frame(width: 52, alignment: .trailing)
-        }
-    }
-
-    private func degreeSlider(_ label: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
-        HStack {
-            Text(label).frame(width: 84, alignment: .leading)
-            Slider(value: value, in: range, step: 0.5)
-            Text(String(format: "%.1f°", value.wrappedValue))
-                .monospacedDigit().frame(width: 52, alignment: .trailing)
-        }
-    }
-
-    private func badge(_ text: String, symbol: String?) -> some View {
-        HStack(spacing: 4) {
-            if let symbol { Image(systemName: symbol) }
-            Text(text)
-        }
-        .font(.caption.monospacedDigit())
-        .padding(.horizontal, 7).padding(.vertical, 3)
-        .background(.black.opacity(0.6), in: Capsule())
-        .foregroundStyle(.white)
-        .padding(8)
+        sliderRow("Near", String(format: "%.1f ft", model.crop.nearFeet), $model.crop.nearFeet, 0...20, step: 0.1)
+        sliderRow("Far", String(format: "%.1f ft", model.crop.farFeet), $model.crop.farFeet, 1...20, step: 0.1)
+        sliderRow("Left", String(format: "%.1f ft", model.crop.leftFeet), $model.crop.leftFeet, 0...15, step: 0.1)
+        sliderRow("Right", String(format: "%.1f ft", model.crop.rightFeet), $model.crop.rightFeet, 0...15, step: 0.1)
+        sliderRow("Floor", String(format: "%.1f ft", model.crop.floorFeet), $model.crop.floorFeet, 0...6, step: 0.1)
+        sliderRow("Top", String(format: "%.1f ft", model.crop.topFeet), $model.crop.topFeet, 1...12, step: 0.1)
+        CropPlot(title: "From the side: floor at the bottom, phone at the left", points: model.cropPoints, crop: model.crop, side: true)
+            .padding(.top, 8)
+        CropPlot(title: "From above: phone at the left", points: model.cropPoints, crop: model.crop, side: false)
+            .padding(.top, 6)
     }
 }
 

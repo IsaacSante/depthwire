@@ -27,6 +27,8 @@ enum DepthWireProtocol {
         static let confidence = Flags(rawValue: 1 << 0)
         static let personMask = Flags(rawValue: 1 << 1)
         static let camera = Flags(rawValue: 1 << 2)
+        /// The phone is being held upright. No plane follows; the picture is still the last landscape one.
+        static let upright = Flags(rawValue: 1 << 3)
     }
 
     struct CameraInfo {
