@@ -1,6 +1,6 @@
-# Run a show
+# Run the install
 
-What to sort out before the doors open.
+What to sort out before people arrive.
 
 ## Wi-Fi or cable
 
@@ -8,7 +8,7 @@ What to sort out before the doors open.
 |---|---|---|
 | Setup | Nothing to do | Two adapters and a cable, see [the gear list](gear.md) |
 | Good for | Testing, short pieces | Anything running for hours |
-| Risk | Busy venue Wi-Fi drops frames | A cable people can trip on: tape it down |
+| Risk | Busy Wi-Fi in a public space drops frames | A cable people can trip on: tape it down |
 
 Both apps show which one is in use. On the Mac it's in the panel on the right; on the phone it's at the bottom left.
 
@@ -19,10 +19,10 @@ Both apps show which one is in use. On the Mac it's in the panel on the right; o
 - **Heat.** A phone that gets hot slows itself down. Keep it out of direct sun and out of a case if it runs warm.
 - **Notifications.** Turn on a Focus mode so a call or an alert doesn't interrupt.
 
-## Before the doors open
+## Before people arrive
 
 1. The Mac says "Receiving depth from phone".
-2. Calibrate with the room empty and the lights as they'll be during the show.
+2. Calibrate with the room empty and the lights as they'll be while the install is running.
 3. Walk the whole active area and watch your visuals respond at the edges.
 4. Leave it running for an hour as a test, with the phone charging.
 
@@ -33,4 +33,4 @@ Both apps show which one is in use. On the Mac it's in the panel on the right; o
 - **The camera disappears from your app:** quit and reopen DepthWire on the Mac.
 - **"Waiting for camera extension" after you approved it:** quit and reopen DepthWire on the Mac.
 - **"Bonjour blocked":** allow DepthWire under System Settings → Privacy & Security → Local Network.
-- **Movement leaves a trail:** open Advanced and lower Steadiness.
+- **Movement leaves a trail:** open Settings and lower Steadiness.

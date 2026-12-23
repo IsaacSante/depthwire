@@ -24,7 +24,7 @@
     <text x="758" y="92">HDMI</text>
   </g>
   <g fill="#55534E" font-size="14">
-    <text x="40" y="200">For long shows, wire it:</text>
+    <text x="40" y="200">For long installs, wire it:</text>
     <text x="40" y="224" fill="#0B0B0B">phone  →  Ethernet + charging adapter  →  100 ft Cat 6 cable  →  USB-C Ethernet adapter  →  Mac</text>
   </g>
 </svg>

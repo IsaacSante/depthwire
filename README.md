@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/iPhone_app-coming_to_the_App_Store-555555?style=for-the-badge&logo=apple&logoColor=white" alt="iPhone app coming to the App Store">
 </p>
 
-<p align="center"><img src="media/how-it-connects.svg" width="820" alt="iPhone to Mac to your visuals to a projector"></p>
+<p align="center"><img src="media/how-it-wires-up.svg" width="820" alt="iPhone to Mac to your visuals to a projector"></p>
 
 ---
 
@@ -22,7 +22,7 @@
 - **A tripod** for the phone
 - **A projector**
 
-That's it for Wi-Fi. For shows that run for hours, add two Ethernet adapters and a long cable, about $70 in all.
+That's it for Wi-Fi. For installs that run for hours, add two Ethernet adapters and a long cable, about $70 in all.
 
 → [The full gear list, with models and prices](guide/gear.md)
 
@@ -70,7 +70,7 @@ In **TouchDesigner**, add a Video Device In TOP and pick DepthWire. Paste in a s
 
 → [TouchDesigner starters](touchdesigner/)
 
-## 5 · Run a show
+## 5 · Run the install
 
 <table><tr>
 <td width="270"><img src="media/install-loop.gif" width="250" alt="The install: a projection reacting to a person"></td>
@@ -78,10 +78,10 @@ In **TouchDesigner**, add a Video Device In TOP and pick DepthWire. Paste in a s
 
 - **Use a cable** for anything that runs for hours.
 - **Keep the phone charging** through its adapter.
-- **Calibrate with the room empty** before the doors open.
+- **Calibrate with the room empty** before people arrive.
 - **Walk the whole area** and watch the edges.
 
-→ [Show checklist and fixes](guide/run-a-show.md)
+→ [Install checklist and fixes](guide/run-the-install.md)
 
 </td>
 </tr></table>
@@ -90,6 +90,6 @@ In **TouchDesigner**, add a Video Device In TOP and pick DepthWire. Paste in a s
 
 <p align="center">
   <a href="docs/development.md">Build from source</a> ·
-  <a href="guide/run-a-show.md#if-it-stops">Troubleshooting</a> ·
+  <a href="guide/run-the-install.md#if-it-stops">Troubleshooting</a> ·
   <a href="LICENSE">MIT license</a>, free for anything
 </p>
