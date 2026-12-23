@@ -67,12 +67,18 @@ final class AppModel: ObservableObject {
     /// Whether the phone is sending a person mask with its frames.
     @Published var hasPersonMask = false
 
-    @Published var nearMeters = Saved.double("near", 0.2) { didSet { changed("near", nearMeters) } }
-    @Published var farMeters = Saved.double("far", 5.0) { didSet { changed("far", farMeters) } }
-    @Published var autoRange = Saved.bool("autoRange", false) { didSet { changed("autoRange", autoRange) } }
+    /// The whole range, which every launch starts with unless distances were saved on purpose.
+    static let fullRange = (near: 0.0, far: 10.0)
+    @Published var nearMeters = AppModel.fullRange.near { didSet { pushSettings() } }
+    @Published var farMeters = AppModel.fullRange.far { didSet { pushSettings() } }
+    @Published var autoRange = false { didSet { pushSettings() } }
+    /// The distances saved with the Save button, used at the next launch; nil when none are.
+    @Published private(set) var savedRange: (near: Double, far: Double)?
+    var rangeIsSaved: Bool { savedRange.map { $0.near == nearMeters && $0.far == farMeters } ?? false }
+    var rangeIsFull: Bool { nearMeters == Self.fullRange.near && farMeters == Self.fullRange.far }
     /// The range auto mode is currently using, for display.
     @Published var autoRangeMeters: (near: Float, far: Float)?
-    @Published var palette = DepthRenderer.Palette(rawValue: Saved.string("palette")) ?? .turbo { didSet { changed("palette", palette.rawValue) } }
+    @Published var palette = DepthRenderer.Palette(rawValue: Saved.string("palette")) ?? .grayscale { didSet { changed("palette", palette.rawValue) } }
     @Published var framing = DepthRenderer.Framing(rawValue: Saved.string("framing")) ?? .fill { didSet { changed("framing", framing.rawValue) } }
     @Published var cropZoom = Saved.double("cropZoom", 1) { didSet { changed("cropZoom", cropZoom) } }
     @Published var cropShiftX = Saved.double("cropShiftX", 0) { didSet { changed("cropShiftX", cropShiftX) } }
@@ -142,6 +148,7 @@ final class AppModel: ObservableObject {
         .appendingPathComponent("DepthWire", isDirectory: true).appendingPathComponent("empty-room.bin")
 
     init() {
+        loadRange()
         installer.onStatus = { [weak self] text in self?.extensionStatus = text }
         receiver.onStatus = { [weak self] text in
             DispatchQueue.main.async { self?.phoneStatus = text }
@@ -208,10 +215,31 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Keeps the current distances for the next launch.
+    func saveRange() {
+        Saved.store.set([nearMeters, farMeters], forKey: "savedRange")
+        savedRange = (nearMeters, farMeters)
+    }
+
+    /// Back to the whole range, now and at the next launch.
+    func resetRange() {
+        Saved.store.removeObject(forKey: "savedRange")
+        savedRange = nil
+        nearMeters = Self.fullRange.near; farMeters = Self.fullRange.far
+    }
+
+    private func loadRange() {
+        // older versions saved every move of the sliders
+        for key in ["near", "far", "autoRange"] { Saved.store.removeObject(forKey: key) }
+        guard let range = Saved.store.array(forKey: "savedRange") as? [Double], range.count == 2 else { return }
+        savedRange = (range[0], range[1])
+        nearMeters = range[0]; farMeters = range[1]
+    }
+
     /// Every setting back to how the app first opens. This run's calibration is kept.
     func resetToDefaults() {
-        nearMeters = 0.2; farMeters = 5.0; autoRange = false
-        palette = .turbo; framing = .fill
+        resetRange(); autoRange = false
+        palette = .grayscale; framing = .fill
         cropZoom = 1; cropShiftX = 0; cropShiftY = 0; showOverview = true
         flipX = false; flipY = false; sizeIndex = 0
         hideRoom = false; peopleFromCamera = false; playerColors = false
@@ -552,7 +580,7 @@ struct ContentView: View {
                          ? String(format: "The phone is sending depth, but everything it sees is farther than Farthest (%.1f m).", model.farMeters)
                          : String(format: "The phone is sending depth, but everything it sees is nearer than Nearest (%.1f m).", model.nearMeters))
                         .font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
-                    Button("Show the whole room") { model.autoRange = false; model.nearMeters = 0; model.farMeters = 10 }
+                    Button("Show the whole room") { model.autoRange = false; model.nearMeters = AppModel.fullRange.near; model.farMeters = AppModel.fullRange.far }
                         .buttonStyle(DWButtonStyle(tone: .problem))
                 }
                 .foregroundStyle(.white)
@@ -970,6 +998,23 @@ struct ContentView: View {
             .disabled(model.autoRange)
         sliderRow("Farthest", String(format: "%.1f m", model.farMeters), $model.farMeters, 0.5...10)
             .disabled(model.autoRange)
+        HStack(spacing: 8) {
+            Button { model.saveRange() } label: {
+                Label(model.rangeIsSaved ? "Near / far saved" : "Save near / far",
+                      systemImage: model.rangeIsSaved ? "checkmark" : "square.and.arrow.down")
+                    .frame(maxWidth: .infinity)
+            }
+            .disabled(model.autoRange || model.rangeIsSaved)
+            .help("Keeps these distances for the next time DepthWire opens. Otherwise it opens showing the whole range.")
+            Button { model.resetRange() } label: {
+                Label("Reset near / far", systemImage: Self.resetSymbol).frame(maxWidth: .infinity)
+            }
+            .disabled(model.autoRange || (model.rangeIsFull && model.savedRange == nil))
+            .help("Back to the whole range, 0 to 10 m, and forgets any saved distances.")
+        }
+        .buttonStyle(DWButtonStyle(tone: Self.rail, filled: false))
+        .padding(.vertical, 8)
+        DWHairline(opacity: 0.25)
     }
 
     @ViewBuilder private var sensitivityControls: some View {

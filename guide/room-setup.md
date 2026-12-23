@@ -23,7 +23,7 @@ Refine again whenever the furniture moves. If the phone moved or you change room
 
 ## 3. Choose the area
 
-- **Nearest / Farthest:** set these to where people will actually stand. Anything outside is ignored, so a doorway or a back wall stops triggering things.
+- **Nearest / Farthest:** set these to where people will actually stand. Anything outside is ignored, so a doorway or a back wall stops triggering things. DepthWire opens on the whole range, 0 to 10 m, every time. To keep your distances for next time, press **Save near / far**; **Reset near / far** goes back to the whole range and forgets them.
 - **More options → crop:** zoom in or shift the picture to keep one part of the room.
 
 The small corner view shows everything the phone sees. Red stripes are too near, blue stripes too far, grey stripes are the hidden room, and the white outline is the part your visuals get.

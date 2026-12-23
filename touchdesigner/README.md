@@ -4,7 +4,7 @@ Small scripts that build a working network from the DepthWire camera. Each one i
 
 ## Before you start
 
-1. In DepthWire on the Mac, **calibrate** the room and set Colors to **Grayscale**.
+1. In DepthWire on the Mac, **calibrate** the room. Leave Colours on **Grayscale**, the default: white is near, black is far.
 2. In TouchDesigner, add a **Video Device In TOP** and pick **DepthWire**.
 
 You now have people in grey on black: white is near, dark is far.
