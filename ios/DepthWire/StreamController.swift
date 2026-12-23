@@ -149,6 +149,10 @@ final class StreamController: NSObject, ObservableObject, ARSessionDelegate, AVC
         return gravity.x
     }
 
+    /// Held sideways, but iOS doesn't report a turn. Without the lock iOS reports it right away,
+    /// even while the screen is still turning.
+    var seemsRotationLocked: Bool { sidewaysTilt != nil && !UIDevice.current.orientation.isLandscape }
+
     @objc private func orientationChanged() {
         // The LiDAR sensor's native image is upright with the phone in landscape, USB-C port on the right.
         // Only landscape is sent. Held upright, the last landscape orientation is kept and the

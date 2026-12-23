@@ -19,8 +19,8 @@ struct ContentView: View {
     /// When depth started reaching a Mac, for the running time.
     @State private var sendingSince: Date?
     @State private var lastTouch = Date()
-    /// Seconds the phone has been held sideways while the screen stayed upright.
-    @State private var stuckUpright = 0
+    /// Since when the phone has been held sideways without iOS turning anything.
+    @State private var stuckSince: Date?
 
     private var isSending: Bool { if case .sending = link { return true }; return false }
 
@@ -57,7 +57,8 @@ struct ContentView: View {
                     if !isSupported {
                         needsPro
                     } else if !landscape {
-                        if stuckUpright >= 2 || Self.demo == "rotationlock" { rotationLocked } else { turnThePhone }
+                        // by the clock, not by counting updates: this redraws with every depth frame
+                        if let stuckSince, clock.date.timeIntervalSince(stuckSince) > 2.5 { rotationLocked } else { turnThePhone }
                     } else {
                         if showSettings {
                             settings(landscape: landscape)
@@ -70,7 +71,8 @@ struct ContentView: View {
                 .frame(width: geo.size.width, height: geo.size.height)
                 .statusBarHidden(true)
                 .onChange(of: clock.date) { _, _ in
-                    stuckUpright = !landscape && controller.sidewaysTilt != nil ? stuckUpright + 1 : 0
+                    let stuck = !landscape && (controller.seemsRotationLocked || Self.demo == "rotationlock")
+                    if stuck != (stuckSince != nil) { stuckSince = stuck ? Date() : nil }
                 }
             }
         }
