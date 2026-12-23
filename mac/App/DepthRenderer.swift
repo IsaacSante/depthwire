@@ -39,8 +39,19 @@ final class DepthRenderer {
         didSet { lut = Self.makeLUT(palette) }
     }
 
+    /// With player labels: round the stair-stepped edge of each player off when the small
+    /// depth picture is scaled up to the output size.
+    var smoothEdges = true
+
     private var lut = DepthRenderer.makeLUT(.turbo)
     private var small = [UInt8]()
+    /// Which pixels of `small` belong to a player: 255 or 0, at the depth map's resolution.
+    private var smallMask = [UInt8]()
+    /// Scratch for `smallMask` scaled up to the output and softened.
+    private var bigMask = [UInt8]()
+    private var bigMaskScratch = [UInt8]()
+    /// Turns the softened mask back into a crisp edge a few pixels wide.
+    private static let edgeTable: [UInt8] = (0..<256).map { UInt8(min(max(($0 - 96) * 4, 0), 255)) }
     private var pool: CVPixelBufferPool?
 
     init() { makePool() }
@@ -83,7 +94,8 @@ final class DepthRenderer {
     /// `labels`, when given, is one byte per depth pixel: 0 = background (drawn black),
     /// 1… = player index.
     func render(millimeters: Data, labels: [UInt8]?, width: Int, height: Int, makePreview: Bool) -> (CVPixelBuffer?, CGImage?) {
-        colorize(millimeters, labels: labels, width: width, height: height)
+        let cutOut = smoothEdges && labels != nil
+        colorize(millimeters, labels: labels, width: width, height: height, cutOut: cutOut)
         if flipX || flipY { flipSmall(width: width, height: height) }
 
         var output: CVPixelBuffer?
@@ -100,6 +112,9 @@ final class DepthRenderer {
                                   width: vImagePixelCount(outWidth), rowBytes: rowBytes)
         vImageBufferFill_ARGB8888(&whole, [0, 0, 0, 255], vImage_Flags(kvImageNoFlags))
 
+        // The part of the depth picture that is drawn, and where in the output it goes.
+        var srcRect = (x: 0, y: 0, w: width, h: height)
+        var dstRect = (x: 0, y: 0, w: outWidth, h: outHeight)
         small.withUnsafeMutableBytes { smallBytes in
             let fitScale = min(Double(outWidth) / Double(width), Double(outHeight) / Double(height))
             let fillScale = max(Double(outWidth) / Double(width), Double(outHeight) / Double(height))
@@ -114,6 +129,7 @@ final class DepthRenderer {
                                     width: vImagePixelCount(width), rowBytes: width * 4)
                 dst = vImage_Buffer(data: base + y * rowBytes + x * 4, height: vImagePixelCount(h),
                                     width: vImagePixelCount(w), rowBytes: rowBytes)
+                dstRect = (x, y, w, h)
             case .fill:
                 // A frame-shaped crop of the source into the whole output.
                 _ = fillScale
@@ -122,11 +138,15 @@ final class DepthRenderer {
                 // the picture was mirrored before cropping, so the kept part moves with it
                 if flipX { x = width - x - w }
                 if flipY { y = height - y - h }
+                srcRect = (x, y, w, h)
                 src = vImage_Buffer(data: smallBytes.baseAddress! + (y * width + x) * 4, height: vImagePixelCount(h),
                                     width: vImagePixelCount(w), rowBytes: width * 4)
                 dst = whole
             }
             vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageNoFlags))
+        }
+        if cutOut {
+            cutOutPlayers(from: srcRect, sourceWidth: width, into: dstRect, base: base, rowBytes: rowBytes)
         }
 
         var preview: CGImage?
@@ -143,8 +163,60 @@ final class DepthRenderer {
         return (output, preview)
     }
 
+    /// Blacks out everything in the scaled-up picture that isn't a player, along a smooth edge.
+    /// The colours were scaled up with the players' colours spread past their edges, so this
+    /// is where the outline is decided: the mask is scaled, softened, then tightened again,
+    /// which turns the blocky steps of the small depth picture into a clean curve.
+    private func cutOutPlayers(from src: (x: Int, y: Int, w: Int, h: Int), sourceWidth: Int,
+                               into dst: (x: Int, y: Int, w: Int, h: Int), base: UnsafeMutableRawPointer, rowBytes: Int) {
+        let count = dst.w * dst.h
+        if bigMask.count != count {
+            bigMask = [UInt8](repeating: 0, count: count)
+            bigMaskScratch = [UInt8](repeating: 0, count: count)
+        }
+        // soften over about three depth pixels: wide enough to turn their steps into a curve
+        let kernel = UInt32(max(3, Int(Double(dst.w) / Double(src.w) * 3)) | 1)
+        let flags = vImage_Flags(kvImageNoFlags)
+        smallMask.withUnsafeMutableBytes { smallBytes in
+            bigMask.withUnsafeMutableBytes { bigBytes in
+                bigMaskScratch.withUnsafeMutableBytes { scratchBytes in
+                    var small = vImage_Buffer(data: smallBytes.baseAddress! + src.y * sourceWidth + src.x,
+                                              height: vImagePixelCount(src.h), width: vImagePixelCount(src.w), rowBytes: sourceWidth)
+                    var big = vImage_Buffer(data: bigBytes.baseAddress, height: vImagePixelCount(dst.h),
+                                            width: vImagePixelCount(dst.w), rowBytes: dst.w)
+                    var scratch = vImage_Buffer(data: scratchBytes.baseAddress, height: vImagePixelCount(dst.h),
+                                                width: vImagePixelCount(dst.w), rowBytes: dst.w)
+                    vImageScale_Planar8(&small, &big, nil, flags)
+                    vImageTentConvolve_Planar8(&big, &scratch, nil, 0, 0, kernel, kernel, 0, vImage_Flags(kvImageEdgeExtend))
+                    vImageTableLookUp_Planar8(&scratch, &big, Self.edgeTable, flags)
+
+                    // the mask goes in as alpha, the colours are multiplied by it, then alpha is made solid again
+                    var picture = vImage_Buffer(data: base + dst.y * rowBytes + dst.x * 4, height: vImagePixelCount(dst.h),
+                                                width: vImagePixelCount(dst.w), rowBytes: rowBytes)
+                    vImageOverwriteChannels_ARGB8888(&big, &picture, &picture, 0x1, flags)
+                    vImagePremultiplyData_RGBA8888(&picture, &picture, flags)
+                    vImageOverwriteChannelsWithScalar_ARGB8888(255, &picture, &picture, 0x1, flags)
+                }
+            }
+        }
+    }
+
     /// Mirrors `small` in place.
     private func flipSmall(width: Int, height: Int) {
+        if smallMask.count == width * height {
+            if flipX {
+                for row in 0..<height {
+                    var a = row * width, b = row * width + width - 1
+                    while a < b { smallMask.swapAt(a, b); a += 1; b -= 1 }
+                }
+            }
+            if flipY {
+                for row in 0..<(height / 2) {
+                    let a = row * width, b = (height - 1 - row) * width
+                    for column in 0..<width { smallMask.swapAt(a + column, b + column) }
+                }
+            }
+        }
         small.withUnsafeMutableBytes { raw in
             let pixels = raw.bindMemory(to: UInt32.self)
             if flipX {
@@ -162,10 +234,16 @@ final class DepthRenderer {
         }
     }
 
-    /// Fills `small` with BGRA colors at the depth map's own resolution.
-    private func colorize(_ millimeters: Data, labels: [UInt8]?, width: Int, height: Int, markers: Bool = false) {
+    /// Fills `small` with BGRA colors at the depth map's own resolution. With `cutOut`, it
+    /// also fills `smallMask` with which pixels are players, and spreads the players' colours
+    /// a few pixels past their edges, so the edge can be cut afterwards without a dark fringe.
+    private func colorize(_ millimeters: Data, labels: [UInt8]?, width: Int, height: Int, markers: Bool = false,
+                          cutOut: Bool = false) {
         let count = width * height
         if small.count != count * 4 { small = [UInt8](repeating: 255, count: count * 4) }
+        if cutOut, smallMask.count != count { smallMask = [UInt8](repeating: 0, count: count) }
+        // 255 = a real colour, 0 = nothing drawn yet, 1… = filled in by that spreading pass
+        var painted = cutOut ? [UInt8](repeating: 0, count: count) : []
 
         let near = nearMeters * 1000
         let far = max(farMeters * 1000, near + 1)
@@ -182,6 +260,13 @@ final class DepthRenderer {
                         let player = labels?[i] ?? 0
                         // diagonal stripes for what's being left out, in the setup overview only
                         let stripe: Float = markers && ((i % width + i / width) / 3) % 2 == 0 ? 1 : 0.6
+                        if cutOut {
+                            // a player's pixel with no reading still belongs to the player: it gets
+                            // its colour from its neighbours below
+                            let inRange = mm >= near && mm <= far
+                            smallMask[i] = player != 0 && (mm == 0 || inRange) ? 255 : 0
+                            painted[i] = player != 0 && inRange ? 255 : 0
+                        }
                         if mm == 0 {
                             color = 0xFF00_0000 // no reading: black
                         } else if mm < near || mm > far {
@@ -204,6 +289,27 @@ final class DepthRenderer {
                         dst[i * 4 + 2] = UInt8((color >> 16) & 0xFF) // R
                         dst[i * 4 + 3] = 255                         // A
                     }
+                }
+            }
+        }
+        guard cutOut else { return }
+        // Spread each player's colours outward a few pixels, one ring per pass.
+        for pass in UInt8(1)...4 {
+            for y in 0..<height {
+                for x in 0..<width {
+                    let i = y * width + x
+                    guard painted[i] == 0 else { continue }
+                    func ready(_ j: Int) -> Bool { painted[j] == 255 || (painted[j] != 0 && painted[j] < pass) }
+                    let from: Int
+                    if x > 0, ready(i - 1) { from = i - 1 }
+                    else if x < width - 1, ready(i + 1) { from = i + 1 }
+                    else if y > 0, ready(i - width) { from = i - width }
+                    else if y < height - 1, ready(i + width) { from = i + width }
+                    else { continue }
+                    small[i * 4] = small[from * 4]
+                    small[i * 4 + 1] = small[from * 4 + 1]
+                    small[i * 4 + 2] = small[from * 4 + 2]
+                    painted[i] = pass
                 }
             }
         }

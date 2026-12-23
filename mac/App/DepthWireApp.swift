@@ -95,6 +95,11 @@ final class AppModel: ObservableObject {
     @Published var minConfidence = DepthPreprocessor.ConfidenceLevel(rawValue: Int(Saved.double("confidence", 0))) ?? .all { didSet { changed("confidence", Double(minConfidence.rawValue)) } }
     @Published var smoothing = Saved.double("smoothing", 0) { didSet { changed("smoothing", smoothing) } }
     @Published var roomState = RoomState.none
+    /// How many times the empty room has been recorded since the last reset: 1 after
+    /// Calibrate, one more for every Refine.
+    @Published var calibrations = 0
+    /// The recording in progress adds to a room already recorded, instead of being the first.
+    @Published var refining = false
     @Published var emptyReason: EmptyReason?
     @Published var crop = CropSettings.load() { didSet { crop.save(); pushSettings() } }
     /// A sample of what the phone sees, in room feet, for the crop-box plots.
@@ -177,12 +182,15 @@ final class AppModel: ObservableObject {
     func recordEmptyRoom() {
         if case .countdown = roomState { return }
         if case .recording = roomState { return }
-        for remaining in (1...3).reversed() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(3 - remaining)) {
+        refining = roomState == .ready
+        // long enough to walk out of a room, not just lean out of the picture
+        let seconds = 5
+        for remaining in (1...seconds).reversed() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(seconds - remaining)) {
                 self.roomState = .countdown(remaining)
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(seconds)) {
             self.roomState = .recording(0)
             self.receiver.queue.async { self.segmenter.beginBackgroundCapture() }
         }
@@ -191,6 +199,7 @@ final class AppModel: ObservableObject {
     /// Forgets the recorded empty room and shows everything again.
     func clearEmptyRoom() {
         hideRoom = false
+        calibrations = 0
         // say so straight away: waiting for the next frame left it reading "Calibrated" with no phone connected
         roomState = .none
         receiver.queue.async { [self] in
@@ -301,7 +310,7 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async {
                 self.roomState = state
                 // a fresh recording is there to be used
-                if finished { self.peopleFromCamera = false; self.hideRoom = true }
+                if finished { self.calibrations += 1; self.peopleFromCamera = false; self.hideRoom = true }
             }
         }
 
@@ -438,10 +447,11 @@ struct ContentView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            pictureSide.frame(width: 840)
+            // the picture takes whatever room the window has, full screen included; the rail stays as it is
+            GeometryReader { geo in pictureSide(height: geo.size.height) }.frame(minWidth: 840, maxWidth: .infinity)
             rail.frame(width: 440)
         }
-        .frame(width: 1280)
+        .frame(minWidth: 1280, maxWidth: .infinity)
         .frame(minHeight: 708, maxHeight: .infinity)
         .ignoresSafeArea()
         .onAppear { if isReceiving, step == .connect { step = .calibrate } }
@@ -456,12 +466,13 @@ struct ContentView: View {
 
     // MARK: the picture
 
-    private var pictureSide: some View {
+    private func pictureSide(height: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             DWLockup(color: Color(white: 0.72), fill: DW.ink)
                 .padding(.leading, 78)
                 .frame(height: 40)
             feed
+                .frame(maxHeight: max(446, height - 262))   // leaves room for what's under it
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 24)
             belowFeed.padding(24)
@@ -486,7 +497,6 @@ struct ContentView: View {
             }
         }
         .aspectRatio(CGFloat(model.outputSize.width) / CGFloat(model.outputSize.height), contentMode: .fit)
-        .frame(maxHeight: 446)
         .overlay { if isCalibrating { Color.black.opacity(0.45) } }
         .overlay { DWBrackets(color: isCalibrating ? DW.signal : .white).padding(10) }
         .overlay(alignment: .topLeading) {
@@ -513,7 +523,7 @@ struct ContentView: View {
                     DWPill(text: "Step out of view")
                 }
             } else if case .recording(let percent) = model.roomState {
-                DWPill(text: "Recording the empty room · \(percent)%")
+                DWPill(text: "\(model.refining ? "Refining" : "Recording") the empty room · \(percent)%")
             }
         }
         .overlay { if isCalibrating { Rectangle().strokeBorder(DW.signal, lineWidth: 3) } }
@@ -690,36 +700,79 @@ struct ContentView: View {
     @ViewBuilder private func calibrateStep(_ tone: DWTone) -> some View {
         switch model.roomState {
         case .countdown(let n):
-            stateBlock(tone, symbol: "timer", word: "Calibrating",
+            stateBlock(tone, symbol: "timer", word: model.refining ? "Refining" : "Calibrating",
                        note: "Step out of view. Recording the empty room in \(n) second\(n == 1 ? "" : "s").")
             Spacer(minLength: 16)
             DWHairline(color: tone.on)
             DWFact(label: "Recording", value: "Starts in \(n) s", tone: tone)
         case .recording(let percent):
-            stateBlock(tone, symbol: "timer", word: "Calibrating",
-                       note: "Recording the empty room. Stay out of view until it's done.")
+            stateBlock(tone, symbol: "timer", word: model.refining ? "Refining" : "Calibrating",
+                       note: model.refining
+                           ? "Adding to the recorded room. Stay out of view until it's done."
+                           : "Recording the empty room. Stay out of view until it's done.")
             Spacer(minLength: 16)
             DWHairline(color: tone.on)
             DWFact(label: "Recording", value: "\(percent)%", tone: tone)
         case .none, .ready:
-            stateBlock(tone, symbol: "viewfinder", word: "Calibrate",
-                       note: "Step out of view. DepthWire learns the empty room, then shows only people. Works in the dark.")
+            // All three actions are always here, so it is plain what exists; the ones that
+            // don't apply yet are dimmed. Calibrate first, then Refine or Reset.
+            let calibrated = model.roomState == .ready
+            stateBlock(tone, symbol: calibrated ? "checkmark" : Self.calibrateSymbol,
+                       word: calibrated ? "Calibrated" : "Calibrate",
+                       note: calibrated
+                           ? "Still seeing specks? Refine records the empty room again and adds it to what's known, so more noise goes each time. Reset starts from nothing."
+                           : "Step out of view. DepthWire learns the empty room, then shows only people. Works in the dark.")
             Spacer(minLength: 16)
-            DWConnection(inUse: connectionInUse, carrying: isReceiving, tone: tone)
-            DWFact(label: "Phone", value: phoneName, tone: tone).padding(.top, 6)
+            if calibrated {
+                DWHairline(color: tone.on)
+                DWFact(label: "Recorded", value: calibrationCount, tone: tone)
+            } else {
+                DWConnection(inUse: connectionInUse, carrying: isReceiving, tone: tone)
+                DWFact(label: "Phone", value: phoneName, tone: tone).padding(.top, 6)
+            }
             Button { model.recordEmptyRoom() } label: {
-                Label(model.roomState == .ready ? "Calibrate again" : "Calibrate", systemImage: "viewfinder")
+                Label(calibrated ? "Calibrated" : "Calibrate", systemImage: calibrated ? "checkmark" : Self.calibrateSymbol)
             }
             .buttonStyle(DWButtonStyle(tone: tone, large: true))
-            .keyboardShortcut(.defaultAction)
-            .disabled(!isReceiving || model.phoneUpright)
+            .keyboardShortcut(calibrated ? nil : .defaultAction)
+            .disabled(calibrated || !isReceiving || model.phoneUpright)
             .padding(.top, 14)
+            HStack(spacing: 8) {
+                Button { model.recordEmptyRoom() } label: {
+                    Label("Refine", systemImage: Self.refineSymbol).frame(maxWidth: .infinity)
+                }
+                .disabled(!calibrated || !isReceiving || model.phoneUpright)
+                .help("Records the empty room again and adds it to what's known. Removes more noise each time.")
+                Button { model.clearEmptyRoom() } label: {
+                    Label("Reset", systemImage: Self.resetSymbol).frame(maxWidth: .infinity)
+                }
+                .disabled(!calibrated)
+                .help("Forgets the recorded room. Use it when the phone moved or you changed rooms.")
+            }
+            .buttonStyle(DWButtonStyle(tone: tone, filled: false))
+            .padding(.top, 8)
             Button { step = .adjust } label: {
-                DWLabel(model.roomState == .ready ? "Keep this calibration" : "Skip · show everything", color: tone.on)
+                DWLabel(calibrated ? "Continue" : "Skip · show everything", color: tone.on)
             }
             .buttonStyle(.plain)
+            .keyboardShortcut(calibrated ? .defaultAction : nil)
             .padding(.top, 10)
         }
+    }
+
+    // One picture for each thing you can do to a calibration, the same wherever it appears.
+    private static let calibrateSymbol = "viewfinder"
+    private static let refineSymbol = "plus.viewfinder"
+    private static let resetSymbol = "arrow.counterclockwise"
+
+    /// "Once", "2 times": how many recordings make up the calibration.
+    private var calibrationCount: String {
+        model.calibrations <= 1 ? "Once" : "\(model.calibrations) times"
+    }
+
+    /// "Calibrated", or "Refined 2×" once it has been added to.
+    private var calibrationWord: String {
+        model.calibrations <= 1 ? "Calibrated" : "Refined \(model.calibrations - 1)×"
     }
 
     @ViewBuilder private func adjustStep(_ tone: DWTone) -> some View {
@@ -842,7 +895,7 @@ struct ContentView: View {
     private func summary(_ row: Row) -> String {
         switch row {
         case .calibration:
-            return model.roomState != .ready ? "Not calibrated" : model.hideRoom ? "Done · room hidden" : "Done · room shown"
+            return model.roomState != .ready ? "Not calibrated" : "\(calibrationWord) · room \(model.hideRoom ? "hidden" : "shown")"
         case .range:
             if model.autoRange { return "Automatic" }
             return String(format: "%.1f to %.1f m", model.nearMeters, model.farMeters)
@@ -886,14 +939,25 @@ struct ContentView: View {
     @ViewBuilder private var calibrationControls: some View {
         controlRow("Calibration") {
             HStack(spacing: 6) {
-                Text(model.roomState == .ready ? "Done" : "None")
-                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(DW.ink)
-                Button(model.roomState == .ready ? "Redo" : "Calibrate") { model.recordEmptyRoom() }
-                    .buttonStyle(DWButtonStyle(tone: Self.rail, filled: model.roomState != .ready))
-                    .disabled(!isReceiving)
-                Button("Reset") { model.clearEmptyRoom() }
-                    .buttonStyle(DWButtonStyle(tone: Self.rail, filled: false))
-                    .disabled(model.roomState != .ready)
+                if model.roomState == .ready {
+                    // calibrated: make it stricter, or start over
+                    Text(calibrationWord)
+                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(DW.ink)
+                    Button { model.recordEmptyRoom() } label: { Label("Refine", systemImage: Self.refineSymbol) }
+                        .buttonStyle(DWButtonStyle(tone: Self.rail, filled: false))
+                        .disabled(!isReceiving)
+                        .help("Records the empty room again and adds it to what's known. Removes more noise each time.")
+                    Button { model.clearEmptyRoom() } label: { Label("Reset", systemImage: Self.resetSymbol) }
+                        .buttonStyle(DWButtonStyle(tone: Self.rail, filled: false))
+                        .help("Forgets the recorded room. Use it when the phone moved or you changed rooms.")
+                } else {
+                    // not calibrated: one thing to do
+                    Text("None")
+                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(DW.ink)
+                    Button { model.recordEmptyRoom() } label: { Label("Calibrate", systemImage: Self.calibrateSymbol) }
+                        .buttonStyle(DWButtonStyle(tone: Self.rail))
+                        .disabled(!isReceiving)
+                }
             }
         }
         if model.roomState == .ready || model.peopleFromCamera {

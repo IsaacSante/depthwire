@@ -14,10 +14,12 @@ About 15 minutes, once the apps are installed and talking to each other.
 In DepthWire on the Mac:
 
 1. Clear the space. Nobody in the phone's view.
-2. Press **Calibrate** and step out for 3 seconds.
+2. Press **Calibrate** and step out. You get 5 seconds, then it records the empty room for a few more. Stay out until the panel stops being orange.
 3. Walk back in. You should appear on a black background, with the room gone.
 
-Do it again whenever the phone or the furniture moves. If you change rooms, press **Reset calibration** first.
+**Still seeing specks?** Press **Refine**. It records the empty room again and adds it to the last recording instead of replacing it: DepthWire keeps the nearest it has ever seen the empty room at each point, so noise that got through the first time is gone after the second or third.
+
+Refine again whenever the furniture moves. If the phone moved or you change rooms, press **Reset** and calibrate from nothing.
 
 ## 3. Choose the area
 

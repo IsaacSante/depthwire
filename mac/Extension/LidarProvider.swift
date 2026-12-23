@@ -208,7 +208,7 @@ final class LidarDeviceSource: NSObject, CMIOExtensionDeviceSource {
 
         let scale = CGFloat(height) / 720
         drawCentered("DepthWire", size: 54 * scale, white: 0.9, y: CGFloat(height) / 2 + 12 * scale)
-        drawCentered("Waiting for depth — open DepthWire on your Mac and iPhone, then tap Stream",
+        drawCentered("Waiting for depth — open DepthWire on your Mac and iPhone",
                      size: 24 * scale, white: 0.55, y: CGFloat(height) / 2 - 40 * scale)
     }
 

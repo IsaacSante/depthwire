@@ -10,7 +10,7 @@ What to sort out before the doors open.
 | Good for | Testing, short pieces | Anything running for hours |
 | Risk | Busy venue Wi-Fi drops frames | A cable people can trip on: tape it down |
 
-Both apps show which one is in use. On the Mac it's in the banner at the top; on the phone it's in the status card.
+Both apps show which one is in use. On the Mac it's in the panel on the right; on the phone it's at the bottom left.
 
 ## Keep the phone alive
 
@@ -21,15 +21,15 @@ Both apps show which one is in use. On the Mac it's in the banner at the top; on
 
 ## Before the doors open
 
-1. Banner on the Mac is green: "Receiving depth".
+1. The Mac says "Receiving depth from phone".
 2. Calibrate with the room empty and the lights as they'll be during the show.
 3. Walk the whole active area and watch your visuals respond at the edges.
 4. Leave it running for an hour as a test, with the phone charging.
 
 ## If it stops
 
-- **Banner goes red:** check the phone. Is DepthWire still open? Is the cable still in? It reconnects by itself once the phone is sending again.
-- **Visuals react to nothing, or to everything:** the phone moved. Calibrate again.
+- **The Mac says "No depth from phone":** check the phone. Is DepthWire still open? Is the cable still in? It reconnects by itself once the phone is sending again.
+- **Visuals react to nothing, or to everything:** the phone moved. Press **Reset**, then **Calibrate**.
 - **The camera disappears from your app:** quit and reopen DepthWire on the Mac.
 - **"Waiting for camera extension" after you approved it:** quit and reopen DepthWire on the Mac.
 - **"Bonjour blocked":** allow DepthWire under System Settings → Privacy & Security → Local Network.

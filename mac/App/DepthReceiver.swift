@@ -37,6 +37,12 @@ final class DepthReceiver {
     private var link = Link.searching { didSet { if link != oldValue { onLink?(link) } } }
     private var phoneName = "iPhone"
     private var via = ""
+    /// Phones that were tried and sent nothing. They wait their turn until every other one
+    /// has been tried, so one that never sends (asleep, or an app left open somewhere that
+    /// has no depth to give) can't keep the Mac from reaching the one that does.
+    private var silent: [NWEndpoint] = []
+    private var current: NWEndpoint?
+    private var gotFrame = false
 
     func start() {
         queue.async { [self] in
@@ -79,15 +85,22 @@ final class DepthReceiver {
     }
 
     private func connectIfNeeded(_ results: Set<NWBrowser.Result>) {
-        guard connection == nil, let result = results.first else { return }
+        guard connection == nil, !results.isEmpty else { return }
+        // In a steady order, the first one that hasn't just been tried and found silent.
+        let found = results.map(\.endpoint).sorted { $0.debugDescription < $1.debugDescription }
+        silent.removeAll { !found.contains($0) }
+        if found.allSatisfy({ silent.contains($0) }) { silent = [] }
+        guard let endpoint = found.first(where: { !silent.contains($0) }) else { return }
+        current = endpoint
+        gotFrame = false
 
         let params = NWParameters.tcp
         params.includePeerToPeer = true
-        let connection = NWConnection(to: result.endpoint, using: params)
+        let connection = NWConnection(to: endpoint, using: params)
         self.connection = connection
 
         var name = "iPhone"
-        if case .service(let serviceName, _, _, _) = result.endpoint { name = serviceName }
+        if case .service(let serviceName, _, _, _) = endpoint { name = serviceName }
         phoneName = name
         lastFrame = Date()   // a new connection gets 3 s to start sending
         link = .connecting(name)
@@ -105,6 +118,8 @@ final class DepthReceiver {
             case .failed, .cancelled:
                 guard self.connection === connection else { return }
                 self.connection = nil
+                // it sent nothing: try any other phone before this one again
+                if !self.gotFrame, let current = self.current, !self.silent.contains(current) { self.silent.append(current) }
                 self.link = .searching
                 self.onStatus?("Looking for your iPhone… open DepthWire on it")
                 self.queue.asyncAfter(deadline: .now() + 1) { [weak self] in
@@ -165,6 +180,8 @@ final class DepthReceiver {
                 let camera = header.flags.contains(.camera)
                     ? DepthWireProtocol.CameraInfo(plane(DepthWireProtocol.CameraInfo.byteCount)) : nil
                 self.lastFrame = Date()
+                self.gotFrame = true
+                self.silent = []
                 self.link = .receiving(self.phoneName, self.via)
                 self.onFrame?(Frame(depth: depth, confidence: confidence, personMask: mask, camera: camera,
                                     width: width, height: height,
