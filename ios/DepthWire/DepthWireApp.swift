@@ -19,11 +19,13 @@ struct ContentView: View {
     /// When depth started reaching a Mac, for the running time.
     @State private var sendingSince: Date?
     @State private var lastTouch = Date()
+    /// Seconds the phone has been held sideways while the screen stayed upright.
+    @State private var stuckUpright = 0
 
     private var isSending: Bool { if case .sending = link { return true }; return false }
 
     #if DEBUG
-    /// `-demo sending` (or `looking`, `nonetwork`) shows that state in the simulator, which has no LiDAR.
+    /// `-demo sending` (or `looking`, `nonetwork`, `rotationlock`) shows that state in the simulator, which has no LiDAR.
     private static let demo = UserDefaults.standard.string(forKey: "demo")
     #else
     private static let demo: String? = nil
@@ -31,7 +33,7 @@ struct ContentView: View {
     private var link: StreamController.Link {
         switch Self.demo {
         case "sending": return .sending(count: 1, via: "Wi-Fi")
-        case "looking", "nonetwork": return .waiting
+        case "looking", "nonetwork", "rotationlock": return .waiting
         default: return controller.link
         }
     }
@@ -51,8 +53,11 @@ struct ContentView: View {
             TimelineView(.periodic(from: .now, by: 1)) { clock in
                 let dimmed = dimScreen && isSending && !showSettings && clock.date.timeIntervalSince(lastTouch) > 60
                 ZStack {
-                    if !landscape {
-                        turnThePhone
+                    // first, whichever way the phone is held: nothing else matters without LiDAR
+                    if !isSupported {
+                        needsPro
+                    } else if !landscape {
+                        if stuckUpright >= 2 || Self.demo == "rotationlock" { rotationLocked } else { turnThePhone }
                     } else {
                         if showSettings {
                             settings(landscape: landscape)
@@ -64,6 +69,9 @@ struct ContentView: View {
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 .statusBarHidden(true)
+                .onChange(of: clock.date) { _, _ in
+                    stuckUpright = !landscape && controller.sidewaysTilt != nil ? stuckUpright + 1 : 0
+                }
             }
         }
         .background(Color.black)
@@ -74,11 +82,11 @@ struct ContentView: View {
         // background, so an unattended setup never needs a button press
         .onAppear {
             controller.startSession()
-            if !controller.isStreaming { controller.setStreaming(true) }
+            if isSupported, !controller.isStreaming { controller.setStreaming(true) }
             if isSending { sendingSince = Date() }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { controller.resume(); lastTouch = Date() }
+            if phase == .active, isSupported { controller.resume(); lastTouch = Date() }
         }
         .onChange(of: isSending) { _, sending in
             sendingSince = sending ? Date() : nil
@@ -117,14 +125,39 @@ struct ContentView: View {
 
     /// DepthWire sends a landscape picture only. Held upright, the screen says so and nothing else.
     private var turnThePhone: some View {
+        notice("rectangle.portrait.rotate", "Turn the phone\nsideways",
+               "If the screen doesn't turn, switch off rotation lock in Control Center.")
+    }
+
+    /// The phone is sideways and the screen didn't follow. Turned to match how it is being held.
+    private var rotationLocked: some View {
+        GeometryReader { geo in
+            notice("lock.rotation", "Rotation is\nlocked",
+                   "Open Control Center and switch off rotation lock. DepthWire only works sideways.")
+                .frame(width: geo.size.height, height: geo.size.width)
+                .rotationEffect(.degrees((controller.sidewaysTilt ?? -1) < 0 ? 90 : -90))
+                .position(x: geo.size.width / 2, y: geo.size.height / 2)
+        }
+        .background(Color.black.ignoresSafeArea())
+    }
+
+    private var needsPro: some View {
+        notice("exclamationmark.triangle", "This iPhone\nhas no LiDAR",
+               "DepthWire needs an iPhone Pro\nor Pro Max, 12 Pro or later.")
+    }
+
+    /// A full-screen message, for when there is nothing else to show.
+    private func notice(_ symbol: String, _ word: String, _ note: String) -> some View {
         VStack(spacing: 16) {
-            Image(systemName: "rectangle.portrait.rotate").font(.system(size: 44, weight: .regular))
+            Image(systemName: symbol).font(.system(size: 44, weight: .regular))
                 .foregroundStyle(DW.signal)
-            DWStateWord(text: "Turn the phone\nsideways", size: 34, color: .white, alignment: .center)
-            Text("DepthWire works in landscape.")
-                .font(.system(size: 14, weight: .medium)).foregroundStyle(.white.opacity(0.75))
+            DWStateWord(text: word, size: 34, color: .white, alignment: .center)
+            Text(note)
+                .font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.8))
+                .frame(maxWidth: 300)
         }
         .multilineTextAlignment(.center)
+        .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black.ignoresSafeArea())
     }
@@ -139,10 +172,6 @@ struct ContentView: View {
     }
 
     private var look: Look {
-        guard isSupported else {
-            return Look(symbol: "exclamationmark.triangle", word: "No LiDAR",
-                        note: "This device has no LiDAR scanner, so it can't measure depth.", isProblem: true)
-        }
         switch link {
         case .sending:
             return Look(symbol: nil, word: "Sending depth\nto Mac", note: controller.thermalNote)

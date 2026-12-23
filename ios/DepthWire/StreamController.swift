@@ -142,6 +142,13 @@ final class StreamController: NSObject, ObservableObject, ARSessionDelegate, AVC
         DispatchQueue.main.async { self.thermalNote = note }
     }
 
+    /// Which side edge is down when the phone is held sideways, or nil when it's upright or flat.
+    /// Read from gravity, because iOS reports no turn at all while rotation lock is on.
+    var sidewaysTilt: Double? {
+        guard let gravity = motion.deviceMotion?.gravity, abs(gravity.x) > 0.8 else { return nil }
+        return gravity.x
+    }
+
     @objc private func orientationChanged() {
         // The LiDAR sensor's native image is upright with the phone in landscape, USB-C port on the right.
         // Only landscape is sent. Held upright, the last landscape orientation is kept and the
