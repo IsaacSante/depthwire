@@ -10,7 +10,7 @@ What to sort out before people arrive.
 | Good for | Testing, short pieces | Anything running for hours |
 | Risk | Busy Wi-Fi in a public space drops frames | A cable people can trip on: tape it down |
 
-Both apps show which one is in use. On the Mac it's in the panel on the right; on the phone it's at the bottom left.
+Plug in a cable and DepthWire moves to it by itself, even with Wi-Fi on. Pull it and depth goes back to Wi-Fi. Both apps show which one is in use. On the Mac it's in the panel on the right; on the phone it's at the bottom left.
 
 ## Keep the phone alive
 

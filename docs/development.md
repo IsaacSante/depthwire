@@ -55,7 +55,7 @@ Mac:    DepthReceiver ─► DepthPreprocessor (noise filter, steadiness)
 
 - **Wire format.** [`Shared/DepthWireProtocol.swift`](../Shared/DepthWireProtocol.swift): a 28-byte header (magic `LDR2`, flags for which planes follow), then an LZ4 payload. Depth is 16-bit millimetres, up to 320×240.
 - **Lens and gravity** travel with every frame, so the Mac can place each pixel in the room.
-- **Transport.** The Mac finds the phone with Bonjour and connects over whatever link exists: Wi-Fi, Ethernet or USB. The phone also listens on port 52346. A connection that goes quiet for 3 seconds is dropped and retried.
+- **Transport.** The Mac finds the phone with Bonjour and connects over whatever link exists: Ethernet, USB or Wi-Fi. A cable is preferred: depth moves to it when one is plugged in, and back to Wi-Fi when it's pulled. The phone also listens on port 52346. A connection that goes quiet for 3 seconds is dropped and retried.
 - **Virtual camera.** The app renders BGRA frames and pushes them into the extension's sink stream; the extension republishes them on its source stream. The sizes it offers are listed in `mac/Shared/CameraConstants.swift`.
 - **Precision.** A virtual camera is 8-bit. In Grayscale that is 256 steps across the chosen range: `distance = Farthest − brightness × (Farthest − Nearest)`.
 
