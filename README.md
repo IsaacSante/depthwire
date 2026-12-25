@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/IsaacSante/depthwire/releases"><img src="https://img.shields.io/badge/Download-DepthWire_for_Mac-FF4A1C?style=for-the-badge&logo=apple&logoColor=white" alt="Download DepthWire for Mac"></a>
-  <img src="https://img.shields.io/badge/iPhone_app-coming_to_the_App_Store-555555?style=for-the-badge&logo=apple&logoColor=white" alt="iPhone app coming to the App Store">
+  <a href="https://apps.apple.com/us/app/depthwire/id6841162107"><img src="https://img.shields.io/badge/App_Store-DepthWire_for_iPhone-FF4A1C?style=for-the-badge&logo=apple&logoColor=white" alt="Get DepthWire for iPhone on the App Store"></a>
 </p>
 
 <p align="center"><img src="media/how-it-wires-up.svg" width="820" alt="iPhone to Mac to your visuals to a projector"></p>
@@ -33,13 +33,13 @@ That's it for Wi-Fi. For installs that run for hours, add two Ethernet adapters 
 <p align="center"><img src="media/mac-receiving.png" width="720" alt="DepthWire for Mac on a MacBook: a person in depth on black, and a card that says Receiving depth from phone"></p>
 
 1. **Mac:** install [DepthWire for Mac](https://github.com/IsaacSante/depthwire/releases) and approve its camera.
-2. **iPhone:** open DepthWire on the same Wi-Fi and turn the phone sideways. It looks for your Mac by itself.
+2. **iPhone:** get [DepthWire on the App Store](https://apps.apple.com/us/app/depthwire/id6841162107), free. Open it on the same Wi-Fi and turn the phone sideways. It looks for your Mac by itself.
 3. The phone says **Sending depth to Mac**, the Mac says **Receiving depth from phone**, and the room appears.
 4. Pick **DepthWire** as the camera in any app.
 
 <p align="center"><img src="media/phone-other-screens.png" width="620" alt="Two other screens: held upright, the phone asks you to turn it sideways; sideways, it looks for the Mac"></p>
 
-The iPhone app isn't on the App Store yet. For now, [build it with Xcode](docs/development.md).
+Got an Ethernet cable between them? DepthWire uses it by itself, even with Wi-Fi on.
 
 ## 3 · Set up the room
 
