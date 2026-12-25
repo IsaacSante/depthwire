@@ -29,8 +29,10 @@ final class StreamController: NSObject, ObservableObject, ARSessionDelegate, AVC
     }
     @Published private(set) var link = Link.stopped
     /// What the phone itself is connected to: "Wi-Fi", "a cable", or nil when neither.
+    /// A cable counts as soon as it's plugged in, even while the phone uses Wi-Fi for everything else.
     @Published private(set) var network: String?
     private let pathMonitor = NWPathMonitor()
+    private var cableCheck: DispatchSourceTimer?
     @Published private(set) var preview: CGImage?
     @Published private(set) var fps: Double = 0
     /// Depth frames processed a second, person masks made a second, and how long one mask takes.
@@ -169,13 +171,40 @@ final class StreamController: NSObject, ObservableObject, ARSessionDelegate, AVC
         arQueue.async { self.quarterTurns = turns; self.isUpright = false }
     }
 
-    func startSession() {
-        pathMonitor.pathUpdateHandler = { [weak self] path in
-            let network: String? = path.status != .satisfied ? nil
-                : path.usesInterfaceType(.wiredEthernet) ? "a cable" : path.usesInterfaceType(.wifi) ? "Wi-Fi" : nil
-            DispatchQueue.main.async { self?.network = network }
+    /// On netQueue.
+    private func updateNetwork() {
+        let path = pathMonitor.currentPath
+        let isOnline = path.status == .satisfied
+        let wifi = path.availableInterfaces.first { $0.type == .wifi }?.name ?? "en0"
+        let hasCable = (isOnline && path.usesInterfaceType(.wiredEthernet)) || Self.hasCable(besides: wifi)
+        let network = hasCable ? "a cable" : isOnline && path.usesInterfaceType(.wifi) ? "Wi-Fi" : nil
+        DispatchQueue.main.async { if self.network != network { self.network = network } }
+    }
+
+    /// Whether a wired port has an address. A cable straight to the Mac has no internet, so
+    /// NWPathMonitor doesn't report it; an "en" port that isn't Wi-Fi only has an address while it's connected.
+    private static func hasCable(besides wifi: String) -> Bool {
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0 else { return false }
+        defer { freeifaddrs(first) }
+        return sequence(first: first, next: { $0?.pointee.ifa_next }).contains { entry in
+            guard let port = entry?.pointee, let address = port.ifa_addr else { return false }
+            let name = String(cString: port.ifa_name)
+            let family = Int32(address.pointee.sa_family)
+            return name.hasPrefix("en") && name != wifi && (family == AF_INET || family == AF_INET6)
+                && port.ifa_flags & UInt32(IFF_RUNNING) != 0
         }
+    }
+
+    func startSession() {
+        pathMonitor.pathUpdateHandler = { [weak self] _ in self?.updateNetwork() }
         pathMonitor.start(queue: netQueue)
+        // a cable straight to the Mac doesn't change the path, so it's looked for every 2 s
+        let timer = DispatchSource.makeTimerSource(queue: netQueue)
+        timer.schedule(deadline: .now() + 2, repeating: 2)
+        timer.setEventHandler { [weak self] in self?.updateNetwork() }
+        timer.resume()
+        cableCheck = timer
         guard isSupported else {
             status = "This device has no LiDAR scanner"
             return
@@ -505,6 +534,12 @@ final class StreamController: NSObject, ObservableObject, ARSessionDelegate, AVC
             guard let self, let newConnection else { return }
             switch state {
             case .ready:
+                if newConnection.currentPath?.usesInterfaceType(.wiredEthernet) == true {
+                    // unplugged: drop it now, so the phone doesn't go on saying the cable is in use
+                    newConnection.viabilityUpdateHandler = { [weak newConnection] viable in
+                        if !viable { newConnection?.cancel() }
+                    }
+                }
                 self.publishStreaming()
             case .failed, .cancelled:
                 self.connections.removeAll { $0 === newConnection }

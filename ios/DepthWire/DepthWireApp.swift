@@ -250,7 +250,8 @@ struct ContentView: View {
                     connection("wifi", "Wi-Fi", active: use == .wifi,
                                detail: use == .wifi ? (isSending ? "In use" : "Default") : use == .ethernet ? "Standby" : "Not joined")
                     connection("cable.connector", "Ethernet", active: use == .ethernet,
-                               detail: use == .ethernet ? (isSending ? "In use" : "Plugged in") : use == .wifi ? "Plug in a cable" : "Not plugged in")
+                               detail: use == .ethernet ? (isSending ? "In use" : "Plugged in")
+                                   : network == "a cable" ? "Plugged in" : use == .wifi ? "Plug in a cable" : "Not plugged in")
                 }
                 Text("Phone and Mac must both use the same one.")
                     .font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.6))
