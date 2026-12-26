@@ -38,6 +38,23 @@ enum RoomState: Equatable {
     case ready
 }
 
+/// What still has to happen before other apps can pick the DepthWire camera. macOS wants two
+/// separate yeses: camera access for the app, and the camera extension in System Settings.
+enum CameraSetup: Equatable {
+    case checking
+    case askingAccess      // macOS is showing its camera question
+    case accessDenied
+    case needsApproval     // the extension waits for a switch in System Settings
+    case needsRestart
+    case notStarted        // allowed, but macOS isn't running it
+    case wrongFolder
+    case failed(String)
+    case ready
+
+    /// Whether someone has to do something, rather than wait a moment.
+    var needsAttention: Bool { self != .checking && self != .ready }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Closing the window quits, so clicking the Dock icon always starts a fresh session.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -52,11 +69,15 @@ private enum Saved {
 }
 
 final class AppModel: ObservableObject {
-    @Published var extensionStatus = "Checking…"
+    @Published private(set) var extensionState = ExtensionInstaller.State.checking
+    @Published private(set) var cameraAccess = AVCaptureDevice.authorizationStatus(for: .video)
+    /// The virtual camera is running and taking frames.
+    @Published private(set) var cameraReady = false
+    /// The extension is installed but its camera hasn't shown up in a reasonable time.
+    @Published private(set) var cameraOverdue = false
     @Published var phoneStatus = "Starting…"
     /// Whether depth is arriving from the phone, and over what.
     @Published var link = DepthReceiver.Link.searching
-    @Published var cameraStatus = "Waiting for camera extension"
     /// What the virtual camera is sending to other apps.
     @Published var preview: CGImage?
     /// The phone's whole picture with what's being left out marked, for the corner view.
@@ -121,7 +142,27 @@ final class AppModel: ObservableObject {
     @Published var lostSince: Date?
     @Published var lastRun: TimeInterval?
 
+    var cameraSetup: CameraSetup {
+        if cameraReady { return .ready }
+        switch cameraAccess {
+        case .notDetermined: return .askingAccess
+        case .denied, .restricted: return .accessDenied
+        default: break
+        }
+        switch extensionState {
+        case .checking: return .checking
+        case .needsApproval: return .needsApproval
+        case .needsRestart: return .needsRestart
+        case .wrongFolder: return .wrongFolder
+        case .failed(let reason): return .failed(reason)
+        case .installed: return cameraOverdue ? .notStarted : .checking
+        }
+    }
+
     private let installer = ExtensionInstaller()
+    private var cameraTimer: Timer?
+    private var installedAt: Date?
+    private var isLooking = false
     private let receiver = DepthReceiver()
 
     // Used only on receiver.queue.
@@ -149,7 +190,11 @@ final class AppModel: ObservableObject {
 
     init() {
         loadRange()
-        installer.onStatus = { [weak self] text in self?.extensionStatus = text }
+        installer.onState = { [weak self] state in
+            self?.extensionState = state
+            self?.installedAt = state == .installed ? Date() : nil
+            self?.cameraOverdue = false
+        }
         receiver.onStatus = { [weak self] text in
             DispatchQueue.main.async { self?.phoneStatus = text }
         }
@@ -176,13 +221,35 @@ final class AppModel: ObservableObject {
         }
         receiver.onFrame = { [weak self] frame in self?.handleFrame(frame) }
 
-        // Reading the camera list from CoreMediaIO needs camera permission.
-        AVCaptureDevice.requestAccess(for: .video) { _ in }
-        installer.activate()
+        // Reading the camera list from CoreMediaIO needs camera permission. The extension is asked
+        // for after that's answered, so macOS shows one question at a time.
+        AVCaptureDevice.requestAccess(for: .video) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.installer.activate()
+                self?.checkCamera()
+            }
+        }
+        cameraTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.checkCamera() }
         try? FileManager.default.removeItem(at: Self.oldRoomFile)
-        receiver.start()
-        receiver.queue.async { [weak self] in self?.connectSinkIfNeeded() }
         pushSettings()
+    }
+
+    /// Notices by itself when the camera gets allowed, with or without a phone connected.
+    private func checkCamera() {
+        guard !cameraReady else { cameraTimer?.invalidate(); return }
+        let access = AVCaptureDevice.authorizationStatus(for: .video)
+        if access != cameraAccess { cameraAccess = access }
+        if let installedAt, !cameraOverdue, Date().timeIntervalSince(installedAt) > 8 { cameraOverdue = true }
+        guard access == .authorized else { return }
+        receiver.queue.async { [weak self] in self?.connectSinkIfNeeded() }
+    }
+
+    /// Starts looking for the phone. macOS asks about the local network at that moment, so this
+    /// waits until the camera is done or you move on from it.
+    func lookForPhone() {
+        guard !isLooking else { return }
+        isLooking = true
+        receiver.start()
     }
 
     /// Counts down so you can step out of view, then records the empty room.
@@ -290,14 +357,10 @@ final class AppModel: ObservableObject {
     private func connectSinkIfNeeded() {
         guard !sink.isConnected else { return }
         let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastSinkAttempt > 2 else { return }
+        guard now - lastSinkAttempt > 0.9 else { return }
         lastSinkAttempt = now
         let connected = sink.connect()
-        DispatchQueue.main.async {
-            self.cameraStatus = connected
-                ? "“\(CameraConstants.deviceName)” is live. Pick it as the camera in any app."
-                : "Waiting for camera extension"
-        }
+        if connected { DispatchQueue.main.async { self.cameraReady = true; self.lookForPhone() } }
     }
 
     private func handleFrame(_ frame: DepthReceiver.Frame) {
@@ -432,12 +495,14 @@ struct ContentView: View {
     @AppStorage("lockControls") private var locked = false
     @State private var step = Step.connect
     @State private var showSettings = false
+    /// The Camera step is only part of setup when macOS still has to allow something.
+    @State private var showCameraStep = false
     @State private var openRow: Row?
 
     enum Step: Int, CaseIterable {
-        case connect, calibrate, adjust
-        var title: String { ["Connect", "Calibrate", "Adjust"][rawValue] }
-        var symbol: String { ["iphone", "viewfinder", "slider.horizontal.3"][rawValue] }
+        case camera, connect, calibrate, adjust
+        var title: String { ["Camera", "Connect", "Calibrate", "Adjust"][rawValue] }
+        var symbol: String { ["video", "iphone", "viewfinder", "slider.horizontal.3"][rawValue] }
     }
 
     enum Row: CaseIterable {
@@ -471,7 +536,7 @@ struct ContentView: View {
         default: return false
         }
     }
-    private var cameraIsConnected: Bool { model.cameraStatus.hasPrefix("“") }
+    private var steps: [Step] { showCameraStep ? Step.allCases : [.connect, .calibrate, .adjust] }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -482,13 +547,28 @@ struct ContentView: View {
         .frame(minWidth: 1280, maxWidth: .infinity)
         .frame(minHeight: 708, maxHeight: .infinity)
         .ignoresSafeArea()
-        .onAppear { if isReceiving, step == .connect { step = .calibrate } }
+        .onAppear {
+            if isReceiving, step == .connect { step = .calibrate }
+            cameraChanged()
+        }
+        .onChange(of: model.cameraSetup) { _, _ in cameraChanged() }
+        .onChange(of: step) { _, new in if new != .camera { model.lookForPhone() } }
         .onChange(of: model.link) { _, _ in
             if isReceiving, step == .connect { step = .calibrate }
         }
         .onChange(of: model.roomState) { old, new in
             // a calibration that just finished moves setup on by itself
             if case .recording = old, new == .ready, !setupDone, step == .calibrate { step = .adjust }
+        }
+    }
+
+    /// Brings the Camera step up when macOS needs something, and moves on once it's done.
+    private func cameraChanged() {
+        if model.cameraSetup.needsAttention, !showCameraStep {
+            showCameraStep = true
+            if !setupDone, !isCalibrating, step != .adjust { step = .camera }
+        } else if model.cameraReady, step == .camera {
+            step = isReceiving ? .calibrate : .connect
         }
     }
 
@@ -620,11 +700,11 @@ struct ContentView: View {
                         .font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
                         .padding(.bottom, 14)
                 }
-                Text(!cameraIsConnected ? "Waiting for the camera extension"
+                Text(!model.cameraReady ? cameraWords.title.replacingOccurrences(of: "\n", with: " ")
                      : model.link == .searching ? "Camera “\(CameraConstants.deviceName)” has no depth"
                      : "Camera “\(CameraConstants.deviceName)” is live")
                     .font(.system(size: 19, weight: .semibold)).foregroundStyle(.white)
-                Text(!cameraIsConnected && model.extensionStatus != "Installed" ? model.extensionStatus
+                Text(!model.cameraReady ? "Other apps can't pick it yet."
                      : "Pick it as the camera in TouchDesigner or any app.")
                     .font(.system(size: 12)).foregroundStyle(.white.opacity(0.55))
                     .fixedSize(horizontal: false, vertical: true)
@@ -682,10 +762,16 @@ struct ContentView: View {
     @ViewBuilder private func setupRail(_ tone: DWTone) -> some View {
         head(tone) {
             HStack(spacing: -1) {
-                ForEach(Step.allCases, id: \.self) { item in
+                ForEach(Array(steps.enumerated()), id: \.element) { index, item in
                     Button { step = item } label: {
-                        Label("\(item.rawValue + 1)  \(item.title)", systemImage: item.symbol)
+                        // four steps only fit when the others leave their picture out
+                        if steps.count == 3 || item == step {
+                            Label("\(index + 1)  \(item.title)", systemImage: item.symbol)
+                        } else {
+                            Text("\(index + 1)  \(item.title)")
+                        }
                     }
+                    .fixedSize()
                     .buttonStyle(DWButtonStyle(tone: tone, filled: item == step))
                     .disabled(isCalibrating)
                 }
@@ -693,12 +779,106 @@ struct ContentView: View {
         } trailing: { EmptyView() }
         Group {
             switch isCalibrating ? Step.calibrate : step {
+            case .camera: cameraStep(tone)
             case .connect: connectStep(tone)
             case .calibrate: calibrateStep(tone)
             case .adjust: adjustStep(tone)
             }
         }
         .padding(.top, 14)
+    }
+
+    private struct CameraWords {
+        let symbol: String, title: String, note: String
+        var button: (title: String, action: () -> Void)?
+    }
+
+    private var cameraWords: CameraWords {
+        switch model.cameraSetup {
+        case .checking:
+            return CameraWords(symbol: "video", title: "Starting\nthe camera", note: "This takes a few seconds.")
+        case .askingAccess:
+            return CameraWords(symbol: "video", title: "Allow\nthe camera",
+                               note: "macOS is asking if DepthWire can use the camera. Click Allow.")
+        case .accessDenied:
+            return CameraWords(symbol: "video.slash", title: "Allow\nthe camera",
+                               note: "Camera access is off. Turn on DepthWire in System Settings, then quit and reopen it.",
+                               button: ("Open System Settings", { Self.openSettings(Self.cameraAccessSettings) }))
+        case .needsApproval:
+            return CameraWords(symbol: "video", title: "Allow\nthe camera",
+                               note: "DepthWire adds a camera other apps can pick. Turn it on in System Settings, under \(Self.extensionPlace).",
+                               button: ("Open System Settings", { Self.openSettings(Self.extensionSettings) }))
+        case .needsRestart:
+            return CameraWords(symbol: "arrow.clockwise", title: "Restart\nyour Mac",
+                               note: "macOS needs a restart to finish adding the camera. Open DepthWire again afterwards.")
+        case .notStarted:
+            return CameraWords(symbol: "arrow.clockwise", title: "Restart\nyour Mac",
+                               note: "The camera is allowed, but macOS hasn't started it. Restart your Mac and open DepthWire again.")
+        case .wrongFolder:
+            return CameraWords(symbol: "folder", title: "Move to\nApplications",
+                               note: "macOS only adds the camera when DepthWire is in the Applications folder. Quit, drag it there and open it again.",
+                               button: ("Show in Finder", { NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL]) }))
+        case .failed(let reason):
+            return CameraWords(symbol: "video.slash", title: "Camera\nnot added", note: reason,
+                               button: ("Try again", { model.reinstallExtension() }))
+        case .ready:
+            return CameraWords(symbol: "checkmark", title: "Camera\nallowed",
+                               note: "Pick “\(CameraConstants.deviceName)” as the camera in TouchDesigner or any app.",
+                               button: ("Next", { step = isReceiving ? .calibrate : .connect }))
+        }
+    }
+
+    private static let cameraAccessSettings = "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+    // macOS 15 moved the switch out of Privacy & Security
+    private static var extensionSettings: String {
+        if #available(macOS 15, *) {
+            return "x-apple.systempreferences:com.apple.ExtensionsPreferences?extensionPointIdentifier=com.apple.system_extension.cmio.extension-point"
+        }
+        return "x-apple.systempreferences:com.apple.preference.security?Security"
+    }
+    private static var extensionPlace: String {
+        if #available(macOS 15, *) { return "Camera Extensions" }
+        return "Privacy & Security"
+    }
+    private static func openSettings(_ address: String) {
+        if let url = URL(string: address) { NSWorkspace.shared.open(url) }
+    }
+
+    @ViewBuilder private func cameraStep(_ tone: DWTone) -> some View {
+        let words = cameraWords
+        stateBlock(tone, symbol: words.symbol, word: words.title, note: words.note)
+        Spacer(minLength: 16)
+        DWHairline(color: tone.on)
+        DWFact(label: "Camera access", value: cameraAccessWord, tone: tone)
+        DWFact(label: "Camera extension", value: cameraExtensionWord, tone: tone)
+        if let button = words.button {
+            Button(button.title) { button.action() }
+                .buttonStyle(DWButtonStyle(tone: tone, large: true))
+                .padding(.top, 14)
+        }
+        if !model.cameraReady {
+            Button { step = .connect } label: { DWLabel("Skip · connect the phone first", color: tone.on) }
+                .buttonStyle(.plain)
+                .padding(.top, 10)
+        }
+    }
+
+    private var cameraAccessWord: String {
+        switch model.cameraAccess {
+        case .authorized: return "Allowed"
+        case .notDetermined: return "Waiting for you"
+        default: return "Off"
+        }
+    }
+    private var cameraExtensionWord: String {
+        if model.cameraReady { return "Allowed" }
+        switch model.extensionState {
+        case .checking: return "–"
+        case .needsApproval: return "Waiting for you"
+        case .installed: return model.cameraOverdue ? "Allowed, not running" : "Allowed"
+        case .needsRestart: return "Needs a restart"
+        case .wrongFolder, .failed: return "Not added"
+        }
     }
 
     @ViewBuilder private func connectStep(_ tone: DWTone) -> some View {
@@ -1164,8 +1344,8 @@ struct ContentView: View {
                 }
                 .padding(.top, 8)
                 .help("Installs or removes the “\(CameraConstants.deviceName)” virtual camera.")
-                if model.extensionStatus != "Installed" {
-                    Text(model.extensionStatus).font(.system(size: 11)).foregroundStyle(DW.mute).padding(.top, 6)
+                if !model.cameraReady {
+                    Text(cameraWords.note).font(.system(size: 11)).foregroundStyle(DW.mute).padding(.top, 6)
                 }
 
                 group("Setup")

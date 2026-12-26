@@ -3,21 +3,30 @@ import SystemExtensions
 
 /// Activates or removes the bundled camera extension.
 final class ExtensionInstaller: NSObject, OSSystemExtensionRequestDelegate {
-    var onStatus: ((String) -> Void)?
+    enum State: Equatable {
+        case checking
+        case needsApproval
+        case installed
+        case needsRestart
+        case wrongFolder   // macOS only installs extensions from apps in /Applications
+        case failed(String)
+    }
+
+    var onState: ((State) -> Void)?
 
     private var extensionIdentifier: String {
         Bundle.main.bundleIdentifier! + ".Extension"
     }
 
     func activate() {
-        onStatus?("Installing…")
+        onState?(.checking)
         let request = OSSystemExtensionRequest.activationRequest(forExtensionWithIdentifier: extensionIdentifier, queue: .main)
         request.delegate = self
         OSSystemExtensionManager.shared.submitRequest(request)
     }
 
     func deactivate() {
-        onStatus?("Removing…")
+        onState?(.checking)
         let request = OSSystemExtensionRequest.deactivationRequest(forExtensionWithIdentifier: extensionIdentifier, queue: .main)
         request.delegate = self
         OSSystemExtensionManager.shared.submitRequest(request)
@@ -30,18 +39,19 @@ final class ExtensionInstaller: NSObject, OSSystemExtensionRequestDelegate {
     }
 
     func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
-        onStatus?("Allow it in System Settings → General → Login Items & Extensions → Camera Extensions")
+        onState?(.needsApproval)
     }
 
     func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
         switch result {
-        case .completed: onStatus?("Installed")
-        case .willCompleteAfterReboot: onStatus?("Restart your Mac to finish")
-        @unknown default: onStatus?("Done")
+        case .completed: onState?(.installed)
+        case .willCompleteAfterReboot: onState?(.needsRestart)
+        @unknown default: onState?(.installed)
         }
     }
 
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
-        onStatus?("Failed: \(error.localizedDescription)")
+        let code = (error as? OSSystemExtensionError)?.code
+        onState?(code == .unsupportedParentBundleLocation ? .wrongFolder : .failed(error.localizedDescription))
     }
 }
