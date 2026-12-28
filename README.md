@@ -34,7 +34,7 @@ That's it for Wi-Fi. For installs that run for hours, add two Ethernet adapters 
 
 1. **Mac:** install [DepthWire for Mac](https://github.com/IsaacSante/depthwire/releases) and approve its camera.
 2. **iPhone:** get [DepthWire on the App Store](https://apps.apple.com/us/app/depthwire/id6841162107), free. Open it on the same Wi-Fi and turn the phone sideways. It looks for your Mac by itself.
-3. The phone says **Sending depth to Mac**, the Mac says **Receiving depth from phone**, and the room appears.
+3. The phone says **Sending depth to Mac**, the Mac says **Receiving depth**, and the room appears.
 4. Pick **DepthWire** as the camera in any app.
 
 <p align="center"><img src="media/phone-other-screens.png" width="620" alt="Two other screens: held upright, the phone asks you to turn it sideways; sideways, it looks for the Mac"></p>
