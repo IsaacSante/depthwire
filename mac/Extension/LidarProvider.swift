@@ -25,7 +25,16 @@ final class LidarDeviceSource: NSObject, CMIOExtensionDeviceSource {
     private var sourceStream: LidarStreamSource!
     private var sinkStream: LidarSinkStreamSource!
 
-    // One entry per CameraConstants.sizes.
+    /// What this camera offers: only the custom size when there is one, else CameraConstants.sizes.
+    /// Only that one, because TouchDesigner has no size menu on the Mac and takes the largest.
+    /// Fixed for as long as the camera exists; a different custom size means a new camera.
+    private let sizes: [(width: Int32, height: Int32)]
+    private let customSize: (width: Int32, height: Int32)?
+    /// Called when the Mac app starts sending a size that needs a new custom size, or none.
+    var onCustomSize: (((width: Int32, height: Int32)?) -> Void)?
+    private var askedForCustomSize = false
+
+    // One entry per size.
     private var videoDescriptions: [CMFormatDescription] = []
     private var bufferPools: [CVPixelBufferPool] = []
     private var placeholders: [CVPixelBuffer?] = []
@@ -41,14 +50,16 @@ final class LidarDeviceSource: NSObject, CMIOExtensionDeviceSource {
     private var latestFrameTime: UInt64 = 0
     private var sinkActive = false
 
-    init(localizedName: String) {
+    init(localizedName: String, customSize: (width: Int32, height: Int32)?) {
+        self.customSize = customSize
+        sizes = customSize.map { [$0] } ?? CameraConstants.sizes
         super.init()
         device = CMIOExtensionDevice(localizedName: localizedName, deviceID: CameraConstants.deviceID,
                                      legacyDeviceID: nil, source: self)
 
         let frameDuration = CMTime(value: 1, timescale: Int32(CameraConstants.frameRate))
         var formats: [CMIOExtensionStreamFormat] = []
-        for size in CameraConstants.sizes {
+        for size in sizes {
             var description: CMFormatDescription?
             CMVideoFormatDescriptionCreate(allocator: kCFAllocatorDefault, codecType: kCVPixelFormatType_32BGRA,
                                            width: size.width, height: size.height,
@@ -126,6 +137,16 @@ final class LidarDeviceSource: NSObject, CMIOExtensionDeviceSource {
                 outputTimer?.cancel()
                 outputTimer = nil
             }
+        }
+    }
+
+    /// Stops everything, before this camera is replaced by one with other sizes.
+    func retire() {
+        stopConsuming()
+        outputQueue.async { [self] in
+            sourceStreamingCount = 0
+            outputTimer?.cancel()
+            outputTimer = nil
         }
     }
 
@@ -279,8 +300,16 @@ final class LidarDeviceSource: NSObject, CMIOExtensionDeviceSource {
     /// Copies an incoming frame into our own pool so the sender can reuse its buffer.
     private func store(_ source: CVPixelBuffer) {
         let width = Int32(CVPixelBufferGetWidth(source)), height = Int32(CVPixelBufferGetHeight(source))
-        guard CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_32BGRA,
-              let index = CameraConstants.sizes.firstIndex(where: { $0.width == width && $0.height == height }) else { return }
+        guard CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_32BGRA else { return }
+        let isListed = CameraConstants.sizes.contains { $0.width == width && $0.height == height }
+        let isCustom = customSize.map { $0.width == width && $0.height == height } ?? false
+        if isListed ? customSize != nil : !isCustom {
+            guard isListed || CameraConstants.allowsCustom(width: Int(width), height: Int(height)), !askedForCustomSize else { return }
+            askedForCustomSize = true
+            onCustomSize?(isListed ? nil : (width, height))
+            return
+        }
+        guard let index = sizes.firstIndex(where: { $0.width == width && $0.height == height }) else { return }
 
         var copy: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, bufferPools[index], &copy)
@@ -424,15 +453,52 @@ final class LidarSinkStreamSource: NSObject, CMIOExtensionStreamSource {
 final class LidarProviderSource: NSObject, CMIOExtensionProviderSource {
     private(set) var provider: CMIOExtensionProvider!
     private var deviceSource: LidarDeviceSource!
+    private let swapQueue = DispatchQueue(label: "depthwire.ext.swap")
 
     init(clientQueue: DispatchQueue?) {
         super.init()
         provider = CMIOExtensionProvider(source: self, clientQueue: clientQueue)
-        deviceSource = LidarDeviceSource(localizedName: CameraConstants.deviceName)
+        addCamera(customSize: Self.savedCustomSize)
+    }
+
+    private func addCamera(customSize: (width: Int32, height: Int32)?) {
+        deviceSource = LidarDeviceSource(localizedName: CameraConstants.deviceName, customSize: customSize)
+        deviceSource.onCustomSize = { [weak self] size in
+            self?.swapQueue.async { self?.replaceCamera(customSize: size) }
+        }
         do {
             try provider.addDevice(deviceSource.device)
         } catch {
             fatalError("Failed to add device: \(error.localizedDescription)")
+        }
+    }
+
+    /// The sizes of a stream can't change while it exists, so the camera is taken away and a new
+    /// one with the same name and ID put in its place. Apps see it unplugged and plugged in again.
+    private func replaceCamera(customSize: (width: Int32, height: Int32)?) {
+        Self.savedCustomSize = customSize
+        let old = deviceSource!
+        old.retire()
+        do {
+            try provider.removeDevice(old.device)
+        } catch {
+            log.error("Failed to remove the camera: \(error.localizedDescription)")
+            return
+        }
+        // long enough for apps to notice it's gone
+        swapQueue.asyncAfter(deadline: .now() + 0.7) { [self] in addCamera(customSize: customSize) }
+    }
+
+    /// Kept, so the camera has the right sizes from the start when macOS launches it again.
+    private static var savedCustomSize: (width: Int32, height: Int32)? {
+        get {
+            guard let size = UserDefaults.standard.array(forKey: "customSize") as? [Int], size.count == 2,
+                  CameraConstants.allowsCustom(width: size[0], height: size[1]) else { return nil }
+            return (Int32(size[0]), Int32(size[1]))
+        }
+        set {
+            if let newValue { UserDefaults.standard.set([Int(newValue.width), Int(newValue.height)], forKey: "customSize") }
+            else { UserDefaults.standard.removeObject(forKey: "customSize") }
         }
     }
 

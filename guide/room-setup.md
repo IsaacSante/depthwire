@@ -24,14 +24,14 @@ Refine again whenever the furniture moves. If the phone moved or you change room
 ## 3. Choose the area
 
 - **Nearest / Farthest:** set these to where people will actually stand. Anything outside is ignored, so a doorway or a back wall stops triggering things. DepthWire opens on the whole range, 0 to 10 m, every time. To keep your distances for next time, press **Save near / far**; **Reset near / far** goes back to the whole range and forgets them.
-- **More options → crop:** zoom in or shift the picture to keep one part of the room.
+- **Crop:** zoom in or out, move the picture, or cut its left, right, top or bottom to black to keep one part of the room.
 
 The small corner view shows everything the phone sees. Red stripes are too near, blue stripes too far, grey stripes are the hidden room, and the white outline is the part your visuals get.
 
 ## 4. Set the output
 
 - **Grayscale** for feeding visuals: white is near, dark is far.
-- **Size:** match your project's resolution.
+- **Size:** match your project's resolution. For one that isn't in the list, open Crop and press **Custom…**. The picture fills it, and the virtual camera restarts.
 - **Flip left ↔ right** if the picture should act like a mirror for people facing the wall.
 
 ## Tips from the first install

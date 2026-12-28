@@ -30,6 +30,8 @@ final class DepthReceiver {
         case receiving(String, String) // phone's name, " over Wi-Fi" / " over a cable…"
     }
     var onLink: ((Link) -> Void)?
+    /// The port on the phone that depth is coming from. Called on `queue`.
+    var onPort: ((UInt16?) -> Void)?
 
     private var browser: NWBrowser?
     private var connection: NWConnection?
@@ -183,6 +185,8 @@ final class DepthReceiver {
 
     private func noteConnected(_ connection: NWConnection) {
         via = Self.describe(connection.currentPath)
+        // usually `DepthWireProtocol.usbPort`, but the phone takes any free one when that is in use
+        if case .hostPort(_, let port) = connection.currentPath?.remoteEndpoint { onPort?(port.rawValue) } else { onPort?(nil) }
         onStatus?("Connected to \(phoneName)\(via)")
     }
 

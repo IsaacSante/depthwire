@@ -21,5 +21,13 @@ enum CameraConstants {
         (width: Int32(1024), height: Int32(1024)),
     ]
 
+    /// What a custom size may be: each side in this range, and no more pixels than 4K.
+    static let customSides = 64...3840
+    static let customPixels = 3840 * 2160
+    static func allowsCustom(width: Int, height: Int) -> Bool {
+        customSides.contains(width) && customSides.contains(height) && width * height <= customPixels
+            && width % 2 == 0 && height % 2 == 0   // apps that convert to video formats need even sides
+    }
+
     static let frameRate = 30
 }

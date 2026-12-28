@@ -163,6 +163,18 @@ struct DWLockup: View {
     }
 }
 
+/// Tells what's inside whether the pointer is over it. Never true for something disabled.
+struct DWHover<Content: View>: View {
+    @ViewBuilder var content: (Bool) -> Content
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
+    var body: some View {
+        content(hovering && isEnabled)
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: hovering)
+    }
+}
+
 /// A square button: filled when it's the main thing to press, outlined otherwise.
 struct DWButtonStyle: ButtonStyle {
     var tone = DWTone.plain
@@ -171,16 +183,35 @@ struct DWButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: large ? 15 : 13, weight: .medium))
-            .foregroundStyle(filled ? tone.fill : tone.on)
-            .padding(.horizontal, large ? 16 : 11)
-            .padding(.vertical, large ? 15 : 8)
-            .frame(maxWidth: large ? .infinity : nil)
-            .background { Rectangle().fill(filled ? tone.on : Color.clear) }
-            .overlay(Rectangle().strokeBorder(tone.on, lineWidth: filled ? 0 : 1.5))
-            .contentShape(Rectangle())
-            .opacity(!isEnabled ? 0.35 : configuration.isPressed ? 0.7 : 1)
+        DWHover { over in
+            // pointed at: a filled button turns orange, an outlined one fills in
+            let solid = filled || over
+            let back = filled && over ? (tone.fill == DW.signal ? DW.white : DW.signal) : tone.on
+            configuration.label
+                .font(.system(size: large ? 15 : 13, weight: .medium))
+                .foregroundStyle(filled && over ? DW.ink : solid ? tone.fill : tone.on)
+                .padding(.horizontal, large ? 16 : 11)
+                .padding(.vertical, large ? 15 : 8)
+                .frame(maxWidth: large ? .infinity : nil)
+                .background { Rectangle().fill(solid ? back : Color.clear) }
+                .overlay(Rectangle().strokeBorder(tone.on, lineWidth: filled ? 0 : 1.5))
+                .contentShape(Rectangle())
+                .opacity(!isEnabled ? 0.35 : configuration.isPressed ? 0.7 : 1)
+        }
+    }
+}
+
+/// A button that is only words: underlined while pointed at.
+struct DWTextButtonStyle: ButtonStyle {
+    var color = DW.ink
+    func makeBody(configuration: Configuration) -> some View {
+        DWHover { over in
+            configuration.label
+                .padding(.vertical, 4)
+                .overlay(alignment: .bottom) { Rectangle().fill(over ? color : .clear).frame(height: 1) }
+                .contentShape(Rectangle())
+                .opacity(configuration.isPressed ? 0.6 : 1)
+        }
     }
 }
 
@@ -195,14 +226,16 @@ struct DWSegment<Value: Hashable>: View {
             ForEach(options.indices, id: \.self) { i in
                 let chosen = options[i].0 == selection
                 Button { selection = options[i].0 } label: {
-                    Text(options[i].1.uppercased())
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .tracking(0.5)
-                        .foregroundStyle(chosen ? tone.fill : tone.on)
-                        .padding(.horizontal, 9).padding(.vertical, 6)
-                        .background(chosen ? tone.on : Color.clear)
-                        .overlay(Rectangle().strokeBorder(tone.on, lineWidth: 1))
-                        .contentShape(Rectangle())
+                    DWHover { over in
+                        Text(options[i].1.uppercased())
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .tracking(0.5)
+                            .foregroundStyle(chosen ? tone.fill : tone.on)
+                            .padding(.horizontal, 9).padding(.vertical, 6)
+                            .background(chosen ? tone.on : over ? DW.signal : Color.clear)
+                            .overlay(Rectangle().strokeBorder(tone.on, lineWidth: 1))
+                            .contentShape(Rectangle())
+                    }
                 }
                 .buttonStyle(.plain)
             }

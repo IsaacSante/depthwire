@@ -51,6 +51,13 @@ final class VirtualCameraSink {
         bufferQueue = nil
     }
 
+    /// Lets go of a camera that is no longer there, or was replaced by one with other sizes.
+    func checkStillThere() -> Bool {
+        if bufferQueue != nil, Self.findDevice() == deviceID { return true }
+        bufferQueue = nil
+        return false
+    }
+
     func enqueue(_ pixelBuffer: CVPixelBuffer) {
         guard let bufferQueue,
               CMSimpleQueueGetCount(bufferQueue) < CMSimpleQueueGetCapacity(bufferQueue) else { return }

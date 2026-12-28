@@ -21,15 +21,21 @@ final class DepthRenderer {
     var nearMeters: Float = 0.2
     var farMeters: Float = 5.0
     var framing: Framing = .fill
-    /// Fill only: which frame-shaped part of the phone's picture is kept. Zoom 1 is the biggest
-    /// part that fits, 2 half as wide; the shifts slide it across what's left, -1…1 (0 centred, +y down).
+    /// Fill only: how big the phone's picture is drawn. 1 just fills the frame, 2 is twice that, and
+    /// under 1 leaves black around it. The shifts slide it across what's cut off, -1…1 (0 centred, +y down).
     var cropZoom: Float = 1
     var cropShiftX: Float = 0
     var cropShiftY: Float = 0
+    /// How much of each side of the finished picture is blacked out, 0…1 of its width or height.
+    var edges = Edges()
+    struct Edges: Equatable {
+        var left: Float = 0, right: Float = 0, top: Float = 0, bottom: Float = 0
+        var isEmpty: Bool { left <= 0 && right <= 0 && top <= 0 && bottom <= 0 }
+    }
     /// Mirror the picture other apps get, left to right and/or top to bottom.
     var flipX = false
     var flipY = false
-    /// The size of the picture other apps get; one of `CameraConstants.sizes`.
+    /// The size of the picture other apps get: one of `CameraConstants.sizes`, or a custom one.
     var outputSize = (width: Int(CameraConstants.output.width), height: Int(CameraConstants.output.height)) {
         didSet { if oldValue != outputSize { makePool() } }
     }
@@ -71,12 +77,45 @@ final class DepthRenderer {
     static func cropRect(width: Int, height: Int, zoom: Float, shiftX: Float, shiftY: Float,
                          output: (width: Int, height: Int)) -> (x: Int, y: Int, w: Int, h: Int) {
         let outWidth = Double(output.width), outHeight = Double(output.height)
-        let fillScale = max(outWidth / Double(width), outHeight / Double(height)) * Double(max(zoom, 1))
+        let fillScale = max(outWidth / Double(width), outHeight / Double(height)) * Double(max(zoom, 0.1))
         let w = max(2, min(width, Int((outWidth / fillScale).rounded())))
         let h = max(2, min(height, Int((outHeight / fillScale).rounded())))
         let x = Int((Double(width - w) / 2 * Double(1 + min(max(shiftX, -1), 1))).rounded())
         let y = Int((Double(height - h) / 2 * Double(1 + min(max(shiftY, -1), 1))).rounded())
         return (x, y, w, h)
+    }
+
+    /// Where the kept part of the depth picture goes in the output: all of it, or less when zoomed out.
+    static func placement(of crop: (x: Int, y: Int, w: Int, h: Int), width: Int, height: Int, zoom: Float,
+                          output: (width: Int, height: Int)) -> (x: Int, y: Int, w: Int, h: Int) {
+        let scale = max(Double(output.width) / Double(width), Double(output.height) / Double(height)) * Double(max(zoom, 0.1))
+        // a side that is cut fills the frame exactly; a side that isn't keeps its own size
+        let w = crop.w < width ? output.width : max(1, min(output.width, Int((Double(width) * scale).rounded())))
+        let h = crop.h < height ? output.height : max(1, min(output.height, Int((Double(height) * scale).rounded())))
+        return ((output.width - w) / 2, (output.height - h) / 2, w, h)
+    }
+
+    /// The part of the phone's own picture that ends up in the output, 0…1 of its width and height,
+    /// for the outline in the corner view.
+    static func keptPart(width: Int, height: Int, framing: Framing, zoom: Float, shiftX: Float, shiftY: Float,
+                         edges: Edges, flipX: Bool, flipY: Bool, output: (width: Int, height: Int)) -> CGRect {
+        // Fit is the zoom at which the whole picture just fits
+        let sx = Double(output.width) / Double(width), sy = Double(output.height) / Double(height)
+        let zoom = framing == .fit ? Float(min(sx, sy) / max(sx, sy)) : zoom
+        let src = cropRect(width: width, height: height, zoom: zoom, shiftX: shiftX, shiftY: shiftY, output: output)
+        let dst = placement(of: src, width: width, height: height, zoom: zoom, output: output)
+        // the edges are cut from the finished picture, so a mirrored one swaps them
+        let left = flipX ? edges.right : edges.left, right = flipX ? edges.left : edges.right
+        let top = flipY ? edges.bottom : edges.top, bottom = flipY ? edges.top : edges.bottom
+        func span(_ low: Float, _ high: Float, _ out: Int, _ d: (Int, Int), _ s: (Int, Int), _ size: Int) -> (Double, Double) {
+            let a = max(Double(low) * Double(out), Double(d.0)), b = min(Double(out) * (1 - Double(high)), Double(d.0 + d.1))
+            let k = Double(s.1) / Double(d.1)
+            let from = (Double(s.0) + (a - Double(d.0)) * k) / Double(size)
+            return (from, max(0, (b - a) * k / Double(size)))
+        }
+        let x = span(left, right, output.width, (dst.x, dst.w), (src.x, src.w), width)
+        let y = span(top, bottom, output.height, (dst.y, dst.h), (src.y, src.h), height)
+        return CGRect(x: x.0, y: y.0, width: x.1, height: y.1)
     }
 
     /// The phone's whole picture for setting up, never sent to other apps: in range in the palette,
@@ -117,7 +156,6 @@ final class DepthRenderer {
         var dstRect = (x: 0, y: 0, w: outWidth, h: outHeight)
         small.withUnsafeMutableBytes { smallBytes in
             let fitScale = min(Double(outWidth) / Double(width), Double(outHeight) / Double(height))
-            let fillScale = max(Double(outWidth) / Double(width), Double(outHeight) / Double(height))
             var src: vImage_Buffer
             var dst: vImage_Buffer
             switch framing {
@@ -131,23 +169,26 @@ final class DepthRenderer {
                                     width: vImagePixelCount(w), rowBytes: rowBytes)
                 dstRect = (x, y, w, h)
             case .fill:
-                // A frame-shaped crop of the source into the whole output.
-                _ = fillScale
+                // A crop of the source into the whole output, or into the middle of it when zoomed out.
                 var (x, y, w, h) = Self.cropRect(width: width, height: height, zoom: cropZoom, shiftX: cropShiftX, shiftY: cropShiftY,
                                                  output: (outWidth, outHeight))
+                dstRect = Self.placement(of: (x, y, w, h), width: width, height: height, zoom: cropZoom, output: (outWidth, outHeight))
                 // the picture was mirrored before cropping, so the kept part moves with it
                 if flipX { x = width - x - w }
                 if flipY { y = height - y - h }
                 srcRect = (x, y, w, h)
                 src = vImage_Buffer(data: smallBytes.baseAddress! + (y * width + x) * 4, height: vImagePixelCount(h),
                                     width: vImagePixelCount(w), rowBytes: width * 4)
-                dst = whole
+                dst = vImage_Buffer(data: base + dstRect.y * rowBytes + dstRect.x * 4, height: vImagePixelCount(dstRect.h),
+                                    width: vImagePixelCount(dstRect.w), rowBytes: rowBytes)
             }
             vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageNoFlags))
         }
         if cutOut {
             cutOutPlayers(from: srcRect, sourceWidth: width, into: dstRect, base: base, rowBytes: rowBytes)
         }
+
+        if !edges.isEmpty { blackOutEdges(base: base, rowBytes: rowBytes, width: outWidth, height: outHeight) }
 
         var preview: CGImage?
         if makePreview {
@@ -161,6 +202,22 @@ final class DepthRenderer {
             }
         }
         return (output, preview)
+    }
+
+    private func blackOutEdges(base: UnsafeMutableRawPointer, rowBytes: Int, width: Int, height: Int) {
+        func pixels(_ part: Float, _ size: Int) -> Int { min(size, max(0, Int((Float(size) * part).rounded()))) }
+        func black(x: Int, y: Int, w: Int, h: Int) {
+            guard w > 0, h > 0 else { return }
+            var area = vImage_Buffer(data: base + y * rowBytes + x * 4, height: vImagePixelCount(h),
+                                     width: vImagePixelCount(w), rowBytes: rowBytes)
+            vImageBufferFill_ARGB8888(&area, [0, 0, 0, 255], vImage_Flags(kvImageNoFlags))
+        }
+        let left = pixels(edges.left, width), right = pixels(edges.right, width)
+        let top = pixels(edges.top, height), bottom = pixels(edges.bottom, height)
+        black(x: 0, y: 0, w: left, h: height)
+        black(x: width - right, y: 0, w: right, h: height)
+        black(x: 0, y: 0, w: width, h: top)
+        black(x: 0, y: height - bottom, w: width, h: bottom)
     }
 
     /// Blacks out everything in the scaled-up picture that isn't a player, along a smooth edge.
