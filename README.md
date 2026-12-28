@@ -3,7 +3,7 @@
 <p align="center">Use an iPhone's LiDAR as a depth camera on your Mac, for interactive installs.</p>
 
 <p align="center">
-  <img src="media/apps-phone-and-mac.png" width="820" alt="DepthWire on a MacBook receiving depth from DepthWire on an iPhone">
+  <img src="media/phone-and-mac-apps.png" width="820" alt="DepthWire on a MacBook receiving depth from DepthWire on an iPhone">
 </p>
 
 <p align="center">
@@ -30,7 +30,7 @@ That's it for Wi-Fi. For installs that run for hours, add two Ethernet adapters 
 
 <p align="center"><img src="media/phone-sending.png" width="620" alt="DepthWire on an iPhone held sideways: Sending depth to Mac, the depth picture, and Wi-Fi in use"></p>
 
-<p align="center"><img src="media/mac-receiving.png" width="720" alt="DepthWire for Mac on a MacBook: a person in depth on black, and a card that says Receiving depth from phone"></p>
+<p align="center"><img src="media/mac-app-receiving.png" width="720" alt="DepthWire for Mac on a MacBook: a person in depth on black, and a card that says Receiving depth"></p>
 
 1. **Mac:** install [DepthWire for Mac](https://github.com/IsaacSante/depthwire/releases) and approve its camera.
 2. **iPhone:** get [DepthWire on the App Store](https://apps.apple.com/us/app/depthwire/id6841162107), free. Open it on the same Wi-Fi and turn the phone sideways. It looks for your Mac by itself.
@@ -47,22 +47,22 @@ Place the phone on the tripod, low, facing the people. Then calibrate:
 
 <table>
 <tr>
-<td width="50%"><img src="media/step-1-room.png" alt="DepthWire showing a person and the whole room in depth, not yet calibrated"><br><b>1. Start.</b> The phone sees the whole room.</td>
+<td width="50%"><img src="media/step-1-start.png" alt="DepthWire showing a person and the whole room in depth, not yet calibrated"><br><b>1. Start.</b> The phone sees the whole room.</td>
 <td width="50%"><img src="media/step-2-countdown.png" alt="The countdown: Step out of view, 2"><br><b>2. Press Calibrate</b> and step out of view. You get 5 seconds.</td>
 </tr>
 <tr>
 <td><img src="media/step-3-recording.png" alt="The panel turns orange while DepthWire records the empty room, 63%"><br><b>3. Stay out while it's orange.</b> It learns the empty room in a few seconds.</td>
-<td><img src="media/step-4-walk-in.png" alt="A person shown as a clean shape on black, the room hidden"><br><b>4. Walk in.</b> The room is gone. Only you show up.</td>
+<td><img src="media/step-4-person-only.png" alt="A person shown as a clean shape on black, the room hidden"><br><b>4. Walk in.</b> The room is gone. Only you show up.</td>
 </tr>
 </table>
 
 Then set how near and how far to look. It works in the dark.
 
-→ [Watch the whole flow](media/calibrate-walkthrough.gif) · [Room setup guide](guide/room-setup.md)
+→ [Watch the whole flow](media/calibrate-flow.gif) · [Room setup guide](guide/room-setup.md)
 
 ## 4 · Make visuals
 
-<p align="center"><img src="media/output-person.png" width="620" alt="What other apps get from DepthWire: a person as a grey shape on black"></p>
+<p align="center"><img src="media/output-one-person.png" width="620" alt="What other apps get from DepthWire: a person as a grey shape on black"></p>
 
 This is what your visuals get: only what wasn't in the empty room. White is near, dark is far.
 
