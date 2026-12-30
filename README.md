@@ -2,13 +2,14 @@
 
 <p align="center">Use an iPhone's LiDAR as a depth camera on your Mac, for interactive installs.</p>
 
-<p align="center">
-  <img src="media/phone-and-mac-apps.png" width="820" alt="DepthWire on a MacBook receiving depth from DepthWire on an iPhone">
-</p>
+## App downloads
+
+<p align="center"><a href="https://github.com/IsaacSante/depthwire/releases"><img src="media/download-mac.svg" width="820" alt="Download DepthWire for Mac"></a></p>
+
+<p align="center"><a href="https://apps.apple.com/us/app/depthwire/id6841162107"><img src="media/download-ios.svg" width="820" alt="Download DepthWire for iOS on the App Store"></a></p>
 
 <p align="center">
-  <a href="https://github.com/IsaacSante/depthwire/releases"><img src="https://img.shields.io/badge/Download-DepthWire_for_Mac-FF4A1C?style=for-the-badge&logo=apple&logoColor=white" alt="Download DepthWire for Mac"></a>
-  <a href="https://apps.apple.com/us/app/depthwire/id6841162107"><img src="https://img.shields.io/badge/App_Store-DepthWire_for_iPhone-FF4A1C?style=for-the-badge&logo=apple&logoColor=white" alt="Get DepthWire for iPhone on the App Store"></a>
+  <img src="media/phone-and-mac-apps.png" width="820" alt="DepthWire on a MacBook receiving depth from DepthWire on an iPhone">
 </p>
 
 <p align="center"><img src="media/how-it-wires-up.svg" width="820" alt="iPhone to Mac to your visuals to a projector"></p>

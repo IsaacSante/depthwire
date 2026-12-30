@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 124" font-family="-apple-system, 'Helvetica Neue', Arial, sans-serif">
+  <rect width="820" height="124" fill="#1F4FFF"/>
+  <text x="40" y="64" fill="#FFFFFF" font-size="44" font-weight="700">Download for iOS</text>
+  <text x="40" y="98" fill="#FFFFFF" font-size="22">Free on the App Store, for iPhones with LiDAR</text>
+  <path d="M752 30V84M728 61L752 85 776 61M724 98H780" fill="none" stroke="#FFFFFF" stroke-width="8"/>
+</svg>
